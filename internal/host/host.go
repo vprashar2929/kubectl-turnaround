@@ -36,3 +36,7 @@ func MountID(source, target string) string {
 type SnapshotRequest struct {
 	MachineID, BootID, Cluster, Member string
 }
+
+type PowerRequest struct {
+	MachineID, BootID string
+}

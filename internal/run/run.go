@@ -129,11 +129,23 @@ type Decision struct {
 }
 
 type Execution struct {
-	Snapshot   *Snapshot
-	Decisions  []Decision
-	Operations []Operation
-	LastError  string
-	Updated    time.Time
+	Boots        map[string]string `json:",omitempty"` // verified post-outage boot IDs
+	Verification *Verification     `json:",omitempty"`
+	Snapshot     *Snapshot
+	Decisions    []Decision
+	Operations   []Operation
+	LastError    string
+	Updated      time.Time
+}
+
+type Verification struct {
+	Passed      bool
+	At          time.Time
+	Differences []string
+}
+
+func (r Record) Verified() bool {
+	return r.Phase == "Completed" || r.Phase == "PartialRecovery"
 }
 
 type Record struct {

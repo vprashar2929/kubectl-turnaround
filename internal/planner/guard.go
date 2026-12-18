@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -79,37 +80,42 @@ func Fixed(s discover.State, targets []run.Target) string {
 	return fingerprint(parts)
 }
 
-// Reuse inspection for host safety during drain. Owned cordons are checked
-// against the operation journal rather than the original scheduling bit.
-func CheckHosts(p run.Plan, s discover.State, now time.Time, abort bool) error {
-	if len(s.Issues) > 0 {
-		return fmt.Errorf("%s: %s", s.Issues[0].Resource, s.Issues[0].Reason)
+// CheckHosts always requires the original membership. Only the listed
+// stopped workers may lack a fresh Lease and SSH inspection.
+func CheckHosts(p run.Plan, s discover.State, now time.Time, restoring bool, offline ...string) error {
+	var problems []error
+	for _, issue := range s.Issues {
+		problems = append(problems, fmt.Errorf("%s: %s", issue.Resource, issue.Reason))
 	}
 	if string(s.Namespace.UID) != p.ClusterUID || s.CAHash != p.CAHash {
-		return fmt.Errorf("cluster identity changed")
+		return errors.Join(append(problems, errors.New("cluster identity unknown or changed"))...)
 	}
 	r := run.Report{Plan: run.Plan{Inventory: p.Inventory, RestartBy: p.RestartBy}}
-	if abort {
+	if restoring {
 		r.Plan.RestartBy = now
 	}
-	inspectNodes(&r, s, now, false)
-	if len(r.Blockers) > 0 {
-		return fmt.Errorf("%s: %s", r.Blockers[0].Resource, r.Blockers[0].Reason)
+	inspectNodes(&r, s, now, false, offline...)
+	for _, b := range r.Blockers {
+		problems = append(problems, fmt.Errorf("%s: %s", b.Resource, b.Reason))
 	}
 	if r.Plan.EtcdID != p.EtcdID || len(p.Nodes) != len(r.Plan.Nodes) {
-		return fmt.Errorf("cluster membership changed")
+		problems = append(problems, errors.New("cluster membership changed or unknown"))
 	}
 	for _, n := range r.Plan.Nodes {
 		idx := slices.IndexFunc(p.Nodes, func(old run.Node) bool { return n.Name == old.Name })
 		if idx < 0 {
 			return fmt.Errorf("unplanned node %s", n.Name)
 		}
-		n.Cordoned = p.Nodes[idx].Cordoned
-		if n != p.Nodes[idx] {
-			return fmt.Errorf("host %s changed since approval", n.Name)
+		expected := p.Nodes[idx]
+		n.Cordoned = expected.Cordoned
+		if !expected.ControlPlane && slices.Contains(offline, n.Name) {
+			n.SSHKey = expected.SSHKey
+		}
+		if n != expected {
+			problems = append(problems, fmt.Errorf("host %s identity or boot differs", n.Name))
 		}
 	}
-	return nil
+	return errors.Join(problems...)
 }
 
 func PodHash(pod core.Pod) string {

@@ -134,10 +134,17 @@ func (m *maintenance) cancelPending(ctx context.Context, op *run.Operation, obj 
 }
 
 func (m *maintenance) patches(ctx context.Context, kind string, undo bool) error {
+	return m.patchGroup(ctx, kind, undo, false)
+}
+
+func (m *maintenance) patchGroup(ctx context.Context, kind string, undo, controlPlane bool) error {
 	ops := m.record.Execution.Operations
 	for i := range ops {
 		op := &ops[i]
 		if op.Kind != kind || (!undo && op.State == "Applied") || (undo && (op.State == "" || op.State == "Restored")) {
+			continue
+		}
+		if _, cp := m.plan.Inventory.ControlPlanes[op.Name]; undo && kind == "Node" && cp != controlPlane {
 			continue
 		}
 		s, err := m.observe(ctx)

@@ -342,3 +342,24 @@ func TestDaemonReplacementKeepsControllerAndPlacement(t *testing.T) {
 	}
 	t.Fatal("missing DaemonSet Pod")
 }
+
+// A stopped worker loses SSH and its Lease, but is still an approved node.
+// The last control-plane check must continue to require all three members.
+func TestLastControlPlaneCheck(t *testing.T) {
+	i, s, e := fixture()
+	p := Build(i, s, e, now, now.Add(time.Hour)).Plan
+	delete(s.Hosts, "n4")
+	s.Leases = slices.Delete(s.Leases, 3, 4)
+	if err := CheckHosts(p, s, now, false, "n4"); err != nil {
+		t.Fatal(err)
+	}
+	s.Nodes[3].UID = "replacement"
+	if CheckHosts(p, s, now, false, "n4") == nil {
+		t.Fatal("replaced offline worker accepted")
+	}
+	s.Nodes[3].UID = "n4"
+	s.Hosts["n1"].Etcd.Healthy = false
+	if CheckHosts(p, s, now, false, "n4") == nil {
+		t.Fatal("two healthy members accepted")
+	}
+}

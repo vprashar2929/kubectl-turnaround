@@ -156,7 +156,7 @@ func (s *Store) Read(id string) ([]run.Record, error) {
 		if expectedUID, expectedStamp, e := index(r); e != nil || expectedUID != uid || expectedStamp != stamp {
 			return nil, errors.New("corrupt run index")
 		}
-		if id != "" || r.Phase != "Completed" && r.Phase != "Aborted" {
+		if id != "" || !r.Verified() && r.Phase != "Aborted" {
 			all = append(all, r)
 		}
 	}
@@ -205,6 +205,12 @@ func (s *Store) Begin(id string) (*run.Record, func(), error) {
 		}
 	}
 	if current == nil {
+		// A fresh verification may inspect a finished outage. The runner
+		// permits no further remote changes in either terminal phase.
+		rows, err = s.Read(id)
+		if err == nil && rows[0].Verified() {
+			return &rows[0], unlock, nil
+		}
 		unlock()
 		return nil, nil, errors.New("run is terminal or missing")
 	}
