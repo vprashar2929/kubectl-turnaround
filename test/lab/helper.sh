@@ -5,6 +5,7 @@ test -f .lab/hosts
 make helper
 test -f .lab/inspect || ssh-keygen -q -t ed25519 -N "" -f .lab/inspect
 test -f .lab/snapshot || ssh-keygen -q -t ed25519 -N "" -f .lab/snapshot
+test -f .lab/power || ssh-keygen -q -t ed25519 -N "" -f .lab/power
 pins=$(mktemp)
 trap 'rm -f "$pins"' EXIT
 for n in cp1 cp2 cp3 worker1 worker2; do
@@ -24,11 +25,13 @@ install -d -m 755 -o root -g root "\$dir"
 chown root:maintenance /home/maintenance
 chmod 750 /home/maintenance
 echo 'restrict,command="sudo -n /usr/local/sbin/turnaround-helper inspect-v1" $(cat .lab/inspect.pub)' > "\$dir/authorized_keys"
+echo 'restrict,command="sudo -n /usr/local/sbin/turnaround-helper poweroff-v1" $(cat .lab/power.pub)' >>"\$dir/authorized_keys"
 if [[ -n "$snapshot" ]]; then
   echo 'restrict,command="sudo -n /usr/local/sbin/turnaround-helper snapshot-v1" $snapshot' >>"\$dir/authorized_keys"
 fi
 chmod 644 "\$dir/authorized_keys"
 echo 'maintenance ALL=(root) NOPASSWD: /usr/local/sbin/turnaround-helper inspect-v1' >/etc/sudoers.d/maintenance
+echo 'maintenance ALL=(root) NOPASSWD: /usr/local/sbin/turnaround-helper poweroff-v1' >>/etc/sudoers.d/maintenance
 if [[ -n "$snapshot" ]]; then
   echo 'maintenance ALL=(root) NOPASSWD: /usr/local/sbin/turnaround-helper snapshot-v1' >>/etc/sudoers.d/maintenance
 fi

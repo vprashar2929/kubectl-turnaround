@@ -69,7 +69,11 @@ func (m *maintenance) drain(ctx context.Context) error {
 			return err
 		}
 	}
-	s, err := m.observe(ctx)
+	return m.checkDrain(ctx)
+}
+
+func (m *maintenance) checkDrain(ctx context.Context, offline ...string) error {
+	s, err := m.observe(ctx, offline...)
 	if err != nil {
 		return err
 	}

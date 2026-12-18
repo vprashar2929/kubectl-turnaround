@@ -2,6 +2,7 @@
 package discover
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -216,7 +218,7 @@ func (s *State) permissions(ctx context.Context, inv inventory.Inventory, path s
 	}
 }
 
-func Observe(ctx context.Context, i inventory.Inventory, o Options) State {
+func Observe(ctx context.Context, i inventory.Inventory, o Options, offline ...string) State {
 	s := State{Hosts: map[string]host.Observation{}, Keys: map[string]string{}}
 	c, e := api(i, o.Kubeconfig)
 	if e != nil {
@@ -224,7 +226,7 @@ func Observe(ctx context.Context, i inventory.Inventory, o Options) State {
 	} else {
 		s.cluster(ctx, c)
 	}
-	s.inspect(ctx, i, o.Key)
+	s.inspect(ctx, i, o.Key, offline...)
 	return s
 }
 
@@ -266,7 +268,7 @@ func healthStatus(ctx context.Context, endpoint string, transport http.RoundTrip
 	return resp.StatusCode
 }
 
-func (s *State) inspect(ctx context.Context, i inventory.Inventory, path string) {
+func (s *State) inspect(ctx context.Context, i inventory.Inventory, path string, offline ...string) {
 	key, e := os.ReadFile(path)
 	if e != nil {
 		s.unknown("SSH", "cannot read identity file")
@@ -285,6 +287,9 @@ func (s *State) inspect(ctx context.Context, i inventory.Inventory, path string)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for n, ip := range i.Hosts() {
+		if slices.Contains(offline, n) {
+			continue
+		}
 		wg.Go(func() {
 			h, k, e := probe(ctx, ip, i.Machine.User, signer, pin)
 			mu.Lock()
@@ -356,25 +361,64 @@ func probe(ctx context.Context, ip, user string, signer ssh.Signer, pin ssh.Host
 	return h, key, err
 }
 
-// Export uses a separate forced-command identity and the exact approved host pin.
-// The remote SHA-256 precedes the snapshot bytes on the authenticated stream.
-func Export(ctx context.Context, p run.Plan, n run.Node, identity string, w io.Writer) ([32]byte, error) {
-	var digest [32]byte
+func dedicated(ctx context.Context, p run.Plan, n run.Node, identity string, timeout time.Duration, fn func(*ssh.Session) error) error {
 	key, err := os.ReadFile(identity)
 	if err != nil {
-		return digest, errors.New("cannot read snapshot identity")
+		return errors.New("cannot read dedicated SSH identity")
 	}
 	signer, err := ssh.ParsePrivateKey(key)
 	if err != nil {
-		return digest, errors.New("invalid snapshot identity")
+		return errors.New("invalid dedicated SSH identity")
 	}
 	pin := func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		if ssh.FingerprintSHA256(key) != n.SSHKey {
-			return errors.New("snapshot host key changed")
+			return errors.New("approved host key changed")
 		}
 		return nil
 	}
-	_, err = session(ctx, n.Address, p.Inventory.Machine.User, signer, pin, 2*time.Minute, func(sess *ssh.Session) error {
+	_, err = session(ctx, n.Address, p.Inventory.Machine.User, signer, pin, timeout, fn)
+	return err
+}
+
+// PowerOff fences the exact boot over direct SSH. Only the bound, forced
+// command can complete the handshake. Persist intent before sending any input.
+func PowerOff(ctx context.Context, p run.Plan, n run.Node, identity string, intent func() error) error {
+	return dedicated(ctx, p, n, identity, 15*time.Second, func(sess *ssh.Session) error {
+		in, err := sess.StdinPipe()
+		if err != nil {
+			return err
+		}
+		out, err := sess.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		if err = sess.Start("poweroff-v1"); err != nil {
+			return err
+		}
+		line, err := bufio.NewReader(io.LimitReader(out, 256)).ReadString('\n')
+		if err != nil || line != "poweroff-v1 "+n.MachineID+" "+n.BootID+"\n" {
+			return errors.New("power helper or approved machine and boot do not match")
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = intent(); err != nil {
+			return err
+		}
+		if err = json.NewEncoder(in).Encode(host.PowerRequest{MachineID: n.MachineID, BootID: n.BootID}); err != nil {
+			return err
+		}
+		if err = in.Close(); err != nil {
+			return err
+		}
+		return sess.Wait()
+	})
+}
+
+// The remote SHA-256 precedes the snapshot bytes on the authenticated stream.
+func Export(ctx context.Context, p run.Plan, n run.Node, identity string, w io.Writer) ([32]byte, error) {
+	var digest [32]byte
+	err := dedicated(ctx, p, n, identity, 2*time.Minute, func(sess *ssh.Session) error {
 		req, _ := json.Marshal(host.SnapshotRequest{MachineID: n.MachineID, BootID: n.BootID, Cluster: p.EtcdID, Member: n.MemberID})
 		sess.Stdin = bytes.NewReader(req)
 		pipe, e := sess.StdoutPipe()

@@ -16,25 +16,32 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func (m *maintenance) observe(ctx context.Context) (discover.State, error) {
+func (m *maintenance) fixed(s discover.State) error {
+	if planner.Fixed(s, m.plan.Targets) != m.plan.Fixed || len(s.HPAs)+len(s.CRDs)+len(s.StatefulSets)+len(s.Controllers) != 0 {
+		return errors.New("workload, storage, system Pod, webhook or controller configuration changed")
+	}
+	return nil
+}
+
+func (m *maintenance) observe(ctx context.Context, offline ...string) (discover.State, error) {
 	p := m.plan
-	abort := m.record.Phase == "Aborting"
-	if !abort {
+	restoring := m.record.Phase == "Aborting" || m.record.Phase == "Recovering" || m.record.Phase == "AwaitingData"
+	if !restoring {
 		if err := m.fresh(); err != nil {
 			return discover.State{}, err
 		}
 	}
-	s := discover.Observe(ctx, p.Inventory, m.opts.Access)
-	if err := planner.CheckHosts(p, s, time.Now(), abort); err != nil {
+	s := discover.Observe(ctx, p.Inventory, m.opts.Access, offline...)
+	if err := planner.CheckHosts(p, s, time.Now(), restoring, offline...); err != nil {
 		return s, err
 	}
 	if err := validateOwnership(m.record.ID, s, m.record.Execution.Operations); err != nil {
 		return s, err
 	}
-	if planner.Fixed(s, p.Targets) != p.Fixed || len(s.HPAs)+len(s.CRDs)+len(s.StatefulSets)+len(s.Controllers) != 0 {
-		return s, errors.New("workload, storage, system Pod, webhook or controller configuration changed")
+	if err := m.fixed(s); err != nil {
+		return s, err
 	}
-	if !abort {
+	if !restoring {
 		for _, op := range m.record.Execution.Operations {
 			if op.Kind == "Pod" && (op.State == "" || op.State == "Denied") {
 				pod, err := bound(s, op.Target)
@@ -49,7 +56,7 @@ func (m *maintenance) observe(ctx context.Context) (discover.State, error) {
 		for _, pod := range s.Pods {
 			switch podOwner(s, pod) {
 			case "system":
-				if !ready(pod) {
+				if !slices.Contains(offline, pod.Spec.NodeName) && !ready(pod) {
 					return s, fmt.Errorf("system Pod %s is not ready", pod.Name)
 				}
 			case "job":
@@ -312,6 +319,17 @@ func (m *maintenance) restored(s discover.State) (bool, error) {
 	if ok, err := jobsFinished(s); !ok || err != nil {
 		return false, err
 	}
+	if ok, err := replicasReady(s); !ok || err != nil {
+		return false, err
+	}
+	err := checkMounts(s, false)
+	if errors.Is(err, errMount) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func replicasReady(s discover.State) (bool, error) {
 	// Fixed pins the original Deployment templates and both sides of every
 	// PVC/PV binding. A new Pod UID may change, its claim layout may not.
 	counts := map[string]int32{}
@@ -319,6 +337,9 @@ func (m *maintenance) restored(s discover.State) (bool, error) {
 		d := deployment(s, pod)
 		if d == nil {
 			continue
+		}
+		if !planner.ImagesMatch(pod.Spec, d.Spec.Template.Spec) {
+			return false, fmt.Errorf("%s/%s container images differ from the approved Deployment", pod.Namespace, pod.Name)
 		}
 		if planner.ClaimLayout(pod.Spec) != planner.ClaimLayout(d.Spec.Template.Spec) {
 			return false, fmt.Errorf("%s/%s claim mounts differ from the approved Deployment", pod.Namespace, pod.Name)
@@ -332,12 +353,6 @@ func (m *maintenance) restored(s discover.State) (bool, error) {
 		if d.Spec.Replicas == nil || counts[string(d.UID)] != *d.Spec.Replicas || d.Status.ObservedGeneration != d.Generation || d.Status.ReadyReplicas != *d.Spec.Replicas || d.Status.Replicas != *d.Spec.Replicas || d.Status.UpdatedReplicas != *d.Spec.Replicas {
 			return false, nil
 		}
-	}
-	if err := checkMounts(s, false); err != nil {
-		if errors.Is(err, errMount) {
-			return false, nil
-		}
-		return false, err
 	}
 	return true, nil
 }

@@ -1,4 +1,4 @@
-// Package maintenance rehearses an approved outage while every machine stays on.
+// Package maintenance coordinates one approved outage from its local journal.
 package maintenance
 
 import (
@@ -19,6 +19,9 @@ import (
 )
 
 type Options struct {
+	ClusterUID, PowerKey                     string
+	ConfirmOff                               string
+	ConfirmData, ConfirmExternal             bool
 	Journal, ID, Actor, Approve, SnapshotKey string
 	Downtime                                 []string
 	Encrypted, Isolated, ResumeSchedules     bool
@@ -100,20 +103,42 @@ func Run(ctx context.Context, mode string, o Options) (*run.Record, error) {
 		if r.Phase != "Preparing" && r.Phase != "ReadyForShutdown" && r.Phase != "Aborting" {
 			return nil, errors.New("abort requires an ongoing rehearsal before shutdown")
 		}
+	case "shutdown", "recover", "verify":
+		if r.Execution == nil || r.Execution.Snapshot == nil {
+			return nil, errors.New("no prepared outage to recover or verify")
+		}
+		if mode == "shutdown" && r.Phase != "ReadyForShutdown" && r.Phase != "ShuttingDown" {
+			return nil, errors.New("shutdown requires a verified drain and no recovery decision")
+		}
+		if mode == "recover" && (r.Verified() || r.Phase == "Recovered") {
+			return r, nil
+		}
 	default:
 		return nil, errors.New("unsupported operation")
 	}
-	m.writer, err = discover.OpenWriter(ctx, p, o.Access.ExecutionConfig)
-	if err != nil {
-		return nil, err
+	if mode == "prepare" || mode == "abort" {
+		m.writer, err = discover.OpenWriter(ctx, p, o.Access.ExecutionConfig)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if r.Execution != nil {
 		r.Execution.LastError = ""
+		if !r.Verified() {
+			r.Execution.Verification = nil
+		}
 	}
-	if mode == "prepare" {
+	switch mode {
+	case "prepare":
 		err = m.prepare(ctx)
-	} else {
+	case "abort":
 		err = m.abort(ctx)
+	case "recover":
+		err = m.recover(ctx)
+	case "shutdown":
+		err = m.shutdown(ctx)
+	case "verify":
+		err = m.verify(ctx)
 	}
 	if err != nil && r.Execution != nil {
 		r.Execution.LastError = err.Error()
@@ -258,7 +283,7 @@ func (m *maintenance) prepare(ctx context.Context) error {
 	}
 	r.Phase = "ReadyForShutdown"
 	r.Checkpoint = "all drains verified"
-	r.Next = "Rehearsal only. Run abort to restore the baseline. Power-off is unavailable."
+	r.Next = "Review the listed hosts. Run abort to cancel or shutdown --confirm-cluster with the exact cluster UID."
 	return m.save()
 }
 
@@ -288,10 +313,25 @@ func (m *maintenance) abort(ctx context.Context) error {
 		r.Next = "Review any snapshot artifacts and create a fresh plan."
 		return m.save()
 	}
-	// Uncordon before waiting for evicted system Pods to return. A cancellation
-	// never sends another eviction and never replays the forward patch.
-	if err := m.patches(ctx, "Node", true); err != nil {
+	if err := m.restoreWorkloads(ctx); err != nil {
 		return err
+	}
+	if err := m.restoreSchedules(ctx); err != nil {
+		return err
+	}
+	r.Phase = "Aborted"
+	r.Checkpoint = "restored baseline verified"
+	r.Pending = ""
+	r.Next = "Verify application data before manually restoring traffic and reconcilers."
+	return m.save()
+}
+
+func (m *maintenance) restoreWorkloads(ctx context.Context) error {
+	// The approved targets are sorted by name, not role.
+	for _, cp := range []bool{true, false} {
+		if err := m.patchGroup(ctx, "Node", true, cp); err != nil {
+			return err
+		}
 	}
 	if err := m.wait(ctx, "system dependencies", m.reconcileEvictions); err != nil {
 		return err
@@ -302,18 +342,35 @@ func (m *maintenance) abort(ctx context.Context) error {
 	if err := m.wait(ctx, "workloads, health and remount", m.restored); err != nil {
 		return err
 	}
+	return m.health(ctx)
+}
+
+func (m *maintenance) health(ctx context.Context) error {
 	if url := m.plan.Inventory.HealthCheck; url != "" && discover.Health(ctx, url)/100 != 2 {
-		return errors.New("restored application HTTPS check failed, schedules remain held")
+		return errors.New("application HTTPS health failed or unknown")
 	}
+	return nil
+}
+
+func (m *maintenance) releaseChecks(ctx context.Context, s discover.State) error {
+	var budgetErr error
+	if planner.BudgetHash(s) != m.plan.BudgetHash {
+		budgetErr = errors.New("disruption budgets differ from the approved baseline")
+	}
+	return errors.Join(budgetErr, m.health(ctx))
+}
+
+func (m *maintenance) restoreSchedules(ctx context.Context) error {
 	if err := m.patches(ctx, "CronJob", true); err != nil {
 		return err
 	}
-	if err := m.wait(ctx, "restored baseline", m.restored); err != nil {
-		return err
-	}
-	r.Phase = "Aborted"
-	r.Checkpoint = "restored baseline verified"
-	r.Pending = ""
-	r.Next = "Verify application data before manually restoring traffic and reconcilers."
-	return m.save()
+	// A resumed schedule may immediately run a missed Job. Use the fresh
+	// observation after Jobs settle before asking anyone to reopen traffic.
+	return m.wait(ctx, "restored baseline", func(s discover.State) (bool, error) {
+		ok, err := m.restored(s)
+		if !ok || err != nil || m.record.Phase == "Aborting" {
+			return ok, err
+		}
+		return true, m.checkBaseline(ctx, s)
+	})
 }

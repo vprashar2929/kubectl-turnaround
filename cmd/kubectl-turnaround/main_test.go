@@ -46,11 +46,14 @@ func TestOfflineHandoff(t *testing.T) {
 	}
 }
 
-func TestPowerAndRecoveryUnavailable(t *testing.T) {
-	for _, cmd := range []string{"shutdown", "recover", "verify"} {
-		var b bytes.Buffer
-		if _, e := execute(t.Context(), []string{cmd, "--help"}, &b, &b); e == nil {
-			t.Error(cmd)
-		}
+func TestVerificationRedactsJournal(t *testing.T) {
+	r := run.Record{ID: "run", Phase: "Recovering", Actor: "private", Execution: &run.Execution{
+		Boots:        map[string]string{"node": "private-boot"},
+		Snapshot:     &run.Snapshot{Path: "/private/snapshot"},
+		Verification: &run.Verification{Differences: []string{"node missing"}},
+	}}
+	var b bytes.Buffer
+	if err := printVerification(&b, r, true); err != nil || strings.Contains(b.String(), "private") || !strings.Contains(b.String(), "node missing") {
+		t.Fatal(err, b.String())
 	}
 }

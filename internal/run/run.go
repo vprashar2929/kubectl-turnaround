@@ -49,6 +49,7 @@ type Plan struct {
 	Fixed                      string            `json:",omitempty"`
 	Writers                    map[string]string `json:",omitempty"`
 	Targets                    []Target          `json:",omitempty"`
+	Preserved                  []Target          `json:",omitempty"` // verify only, never patched
 	Inventory                  inventory.Inventory
 	ClusterUID, CAHash, EtcdID string
 	RestartBy                  time.Time
@@ -76,6 +77,7 @@ func (r *Report) Finish() {
 	slices.SortFunc(p.Inventory.Workloads, func(a, b inventory.Workload) int { return cmp.Compare(a.Key(), b.Key()) })
 	slices.SortFunc(p.Evidence.Backups, func(a, b Backup) int { return cmp.Compare(a.Claim, b.Claim) })
 	slices.SortFunc(p.Nodes, func(a, b Node) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(p.Preserved, func(a, b Target) int { return cmp.Compare(a.Key(), b.Key()) })
 	for _, set := range [][]string{p.Baseline, p.Downtime} {
 		slices.Sort(set)
 	}
@@ -129,11 +131,23 @@ type Decision struct {
 }
 
 type Execution struct {
-	Snapshot   *Snapshot
-	Decisions  []Decision
-	Operations []Operation
-	LastError  string
-	Updated    time.Time
+	Boots        map[string]string `json:",omitempty"` // verified post-outage boot IDs
+	Verification *Verification     `json:",omitempty"`
+	Snapshot     *Snapshot
+	Decisions    []Decision
+	Operations   []Operation
+	LastError    string
+	Updated      time.Time
+}
+
+type Verification struct {
+	Passed      bool
+	At          time.Time
+	Differences []string
+}
+
+func (r Record) Verified() bool {
+	return r.Phase == "Completed" || r.Phase == "PartialRecovery"
 }
 
 type Record struct {

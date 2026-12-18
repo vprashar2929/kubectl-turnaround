@@ -1,4 +1,4 @@
-# Rehearsing a maintenance window
+# Operating a maintenance window
 
 Use a dedicated management host that stays available when the cluster API and DNS are down. Keep the journal on encrypted persistent storage. Every operator working on the same cluster must use the same journal. Its default path is `~/.kube-maintenance/runs.db`. Set `--journal` on every command if you choose a different path.
 
@@ -47,7 +47,33 @@ Use the [step-by-step lab procedure](../test/lab/README.md#rehearse-and-cancel) 
 
 If a Job finishes during preparation and retains a Pod outside the approved plan, cancel and create a fresh plan to review its UID. If eviction delivery is uncertain, abort keeps the writer held while the request can still affect the original Pod. Inspect its identity, version and disruption status. Retry abort once Kubernetes resolves the operation. Never force-delete a Pod or remove a budget to advance the run.
 
-### Interpreting results
+## Shut down from a reviewed drain
+
+The [lab procedure](../test/lab/README.md#shut-down-and-recover) shows the commands. Keep the management host, independent console, external storage and load balancer running. Restrict a third SSH key to `poweroff-v1`. Anyone with this private key and the host identities can halt the lab. Store it separately from the inspection and snapshot keys.
+
+1. At `ReadyForShutdown`, review the exact names, addresses, order and cluster UID in `status --offline`. To cancel, run `abort` before requesting power-off.
+2. Supply the reviewed kube-system UID with `--confirm-cluster`. A request with `--power-identity` targets one host. The CLI rechecks the snapshot, drains and live hosts up to and including the first control-plane request. After that it uses only the journal, direct pinned SSH and console confirmations.
+3. Check the pending host in the independent console. Only after observing it off, record `--confirm-off NODE`. The CLI records the actor and time. Repeat for the next host. Keep confirmed machines off. Wait for `Offline` before maintenance.
+
+The restart deadline and data backup age apply to every new power request, even after quorum is lost. If either expires, resolve any pending request through the console. Use `abort` before the first request or `recover` after a confirmed stop. Neither path requires a fresh approval window.
+
+A queued [systemctl poweroff](https://man7.org/linux/man-pages/man1/systemctl.1.html) or a lost SSH session leaves the request pending. After interruption check the journal before issuing any command. Never infer power state from SSH or API availability. If the host remains on, investigate the original request from the console. Resolve it to an orderly stop on the approved machine and boot before confirming. Do not force a shutdown. To end a partial shutdown choose `recover`, adding `--confirm-off NODE` if a confirmed stop is still pending. Once recovery starts, all unsent shutdowns are cancelled.
+
+## Recover and verify
+
+Start `recover --run ID` with the original journal, even when Kubernetes is unreachable. Follow the saved next action. Check external dependencies and start all stopped control planes manually before checking the API. The CLI requires the original machines, changed boots on stopped hosts, three healthy original etcd members, the original API identity and fresh node Leases. Start the stopped workers when prompted. Never reinitialize the cluster or restore a snapshot as a routine restart step.
+
+If a worker started early, leave it running. Repeat `recover` when prompted. The worker stage still checks its original identity, new boot over SSH and fresh Lease before restoring any workloads.
+
+Repeat `recover` with inspection and execution access. The CLI removes owned cordons in control-plane then worker order. It waits for system Pods, DNS, storage and workloads. At `AwaitingData`, independently read the original application data. Review missed Jobs before accepting `--confirm-data --resume-schedules`.
+
+Recovery checks disruption budgets and configured HTTPS health before each schedule resumes. After Jobs settle, it checks the baseline again. If this fails, keep traffic isolated. Some schedules may already be running. Inspect them, resolve the cause and recheck the data before repeating the same command. The CLI skips restored schedules. Only at `AwaitingExternal` should you restore traffic and reconcilers and attest with `--confirm-external`. An expired API credential can be replaced without changing the saved plan.
+
+Run `verify` with the reader and inspection key. It records fresh observations locally without Kubernetes or host writes. A failed or unknown check or unresolved decision exits nonzero. Only an independently confirmed full outage can reach `Completed`. A verified partial run ends in `PartialRecovery`. Repeat verification to check current health. The terminal phase describes the historical outcome, so check the latest verification time, differences and exit code.
+
+Planning and verification compare the named container and init-container image references on application and CoreDNS Pods with their Deployment templates. A mutable image tag cannot establish binary identity. Fresh plans also record the original values of untouched cordons, replica counts and schedules for individual diagnostics. Older runs retain their original configuration hash checks. Create a fresh plan before preparing a previously unstarted run.
+
+## Interpreting results
 
 | Exit | Meaning |
 |---|---|
