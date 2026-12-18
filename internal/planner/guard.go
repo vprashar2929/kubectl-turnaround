@@ -110,6 +110,11 @@ func CheckHosts(p run.Plan, s discover.State, now time.Time, restoring bool, off
 		n.Cordoned = expected.Cordoned
 		if !expected.ControlPlane && slices.Contains(offline, n.Name) {
 			n.SSHKey = expected.SSHKey
+			if restoring {
+				// A worker may already have restarted. Verify its new boot
+				// with SSH and a fresh Lease in the worker stage.
+				n.BootID = expected.BootID
+			}
 		}
 		if n != expected {
 			problems = append(problems, fmt.Errorf("host %s identity or boot differs", n.Name))

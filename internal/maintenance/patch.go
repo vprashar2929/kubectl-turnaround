@@ -179,6 +179,11 @@ func (m *maintenance) patchGroup(ctx context.Context, kind string, undo, control
 					m.record.Next = "Suspended CronJobs may start missed Jobs immediately. Review missed schedules and repeat abort with --resume-schedules to accept this."
 					return errors.New("explicit schedule decision required")
 				}
+				if m.record.Phase == "AwaitingData" {
+					if err := m.releaseChecks(ctx, s); err != nil {
+						return err
+					}
+				}
 				m.decision("accept possible missed Jobs and resume " + op.Key())
 			}
 			if !undo && kind == "Deployment" {

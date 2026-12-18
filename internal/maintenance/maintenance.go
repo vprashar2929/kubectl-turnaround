@@ -347,14 +347,30 @@ func (m *maintenance) restoreWorkloads(ctx context.Context) error {
 
 func (m *maintenance) health(ctx context.Context) error {
 	if url := m.plan.Inventory.HealthCheck; url != "" && discover.Health(ctx, url)/100 != 2 {
-		return errors.New("restored application HTTPS check failed, schedules remain held")
+		return errors.New("application HTTPS health failed or unknown")
 	}
 	return nil
+}
+
+func (m *maintenance) releaseChecks(ctx context.Context, s discover.State) error {
+	var budgetErr error
+	if planner.BudgetHash(s) != m.plan.BudgetHash {
+		budgetErr = errors.New("disruption budgets differ from the approved baseline")
+	}
+	return errors.Join(budgetErr, m.health(ctx))
 }
 
 func (m *maintenance) restoreSchedules(ctx context.Context) error {
 	if err := m.patches(ctx, "CronJob", true); err != nil {
 		return err
 	}
-	return m.wait(ctx, "restored baseline", m.restored)
+	// A resumed schedule may immediately run a missed Job. Use the fresh
+	// observation after Jobs settle before asking anyone to reopen traffic.
+	return m.wait(ctx, "restored baseline", func(s discover.State) (bool, error) {
+		ok, err := m.restored(s)
+		if !ok || err != nil || m.record.Phase == "Aborting" {
+			return ok, err
+		}
+		return true, m.checkBaseline(ctx, s)
+	})
 }

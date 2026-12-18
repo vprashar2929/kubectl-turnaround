@@ -85,6 +85,11 @@ kubectl turnaround verify "${run[@]}" "${read_access[@]}" --json
 
 Expect `Passed` and the correct outcome, either `PartialRecovery` or `Completed`. Repeat recovery and verification. Check the original order again, the preserved scheduling and workload state described above and the previous boot logs on each restarted guest, for example `limactl shell m1km-cp1 -- sudo -n journalctl -b -1 -u kubelet -u systemd-poweroff.service`.
 
+### Recovery regression checks
+
+- For the one-worker exercise, choose recovery and start worker 1 before repeating `recover` for control-plane verification. Wait until Kubernetes reports the new worker boot ID. The first inspection should verify the control planes. The next one must verify the worker over SSH and check its Lease before restoring workloads.
+- To test the traffic decision, use a controlled, trusted HTTPS endpoint in a separate lab plan. Return 200 while `nightly` is suspended and 503 once it resumes. Expect recovery to stay at `AwaitingData` with traffic isolated. Restore the 200 response, recheck the order and retry. Expect `AwaitingExternal` without a second patch to `nightly`. The default fixture has no external HTTPS endpoint.
+
 ## Rebuild from fresh guests
 
 The tested environment uses Apple Silicon, Lima with VZ, kubectl, jq, curl, OpenSSH, OpenSSL, Go, Make and standard macOS utilities. Allocate 11 GiB of guest RAM and six sparse 14 GiB disks. Use a FileVault-protected management disk with working VM-to-host routing. No host directories are mounted in guests. The inventory depends on the original VM identities and IP addresses.
@@ -150,6 +155,7 @@ The automated checks cover inspection. Preparation, cancellation and live outage
 
 - **Partial outage.** After one worker shutdown, abort and repeated power requests were refused. The worker returned with a new boot ID. The original cordon and application data survived. Verification recorded `PartialRecovery`.
 - **Two full outages.** In each exercise Lima showed all five cluster guests stopped and the hub running. The final two requests used direct SSH without Kubernetes credentials. With networking denied, offline status and the initial recovery prompt worked. An early retry stopped while the API was unavailable. On the second cold start Flannel timed out reaching Kubernetes. The CLI held the writer at zero until networking and CoreDNS recovered. After manual startup, all original members and machines returned with new host boot IDs. The Service returned the expected order before schedule release. Repeating recovery left the journal unchanged. Fresh verification recorded `Completed`.
+- **Follow-up outages.** One worker restarted before control-plane inspection. Recovery verified its new boot at the worker stage and recorded `PartialRecovery`. A further five-VM outage reached `Completed` after an early API readiness refusal. Both runs preserved the original order, cordon, zero replicas and paused schedule. In isolated replays, changed Pod images blocked verification, and HTTP 503 or changed disruption budgets after schedule release prevented the traffic prompt. Retrying a lost patch response did not issue a duplicate patch.
 
 ### Limits of the evidence
 

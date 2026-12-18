@@ -11,6 +11,25 @@ import (
 	"github.com/vprashar2929/kubectl-turnaround/internal/run"
 )
 
+func TestShutdownAfterQuorumLoss(t *testing.T) {
+	p := run.Plan{ClusterUID: "cluster", Nodes: []run.Node{
+		{Name: "w1"}, {Name: "w2"}, {Name: "cp1", ControlPlane: true},
+		{Name: "cp2", ControlPlane: true}, {Name: "cp3", ControlPlane: true},
+	}}
+	p.Inventory.Workers = map[string]string{"w1": "", "w2": ""}
+	r := run.Record{Phase: "ShuttingDown", Confirmations: []string{"w1", "w2", "cp1", "cp2"}, Execution: &run.Execution{}}
+	m := maintenance{record: &r, plan: p, opts: Options{ClusterUID: p.ClusterUID, PowerKey: "unused"}}
+	if err := m.shutdown(t.Context()); err == nil || !strings.Contains(err.Error(), "deadline passed") {
+		t.Fatal(err)
+	}
+	m.plan.RestartBy = time.Now().Add(time.Hour)
+	m.plan.Inventory.MaxDataBackupAge = time.Hour
+	m.plan.Evidence.Backups = []run.Backup{{Finished: time.Now().Add(-2 * time.Hour)}}
+	if err := m.shutdown(t.Context()); err == nil || !strings.Contains(err.Error(), "stale data backup") {
+		t.Fatal(err)
+	}
+}
+
 // Simulate losing the process after persisting a halt intent. The second
 // operator starts with no credentials, no API and only the saved journal.
 func TestInterruptedShutdown(t *testing.T) {

@@ -34,6 +34,15 @@ func (m *maintenance) shutdown(ctx context.Context) error {
 			return fmt.Errorf("incomplete preparation of %s", op.Key())
 		}
 	}
+	// These local limits still apply after the API and quorum are gone.
+	if err = m.fresh(); err != nil {
+		if i > 0 {
+			r.Next = "The reviewed window or backup has expired. Run recover to end this partial shutdown."
+		} else {
+			r.Next = "Run abort to restore the cluster before creating a new plan."
+		}
+		return err
+	}
 	n := order[i]
 	// The first control plane is the last point where all three members,
 	// the API and the drain can be required. Never open an API client later.
@@ -46,6 +55,9 @@ func (m *maintenance) shutdown(ctx context.Context) error {
 		}
 	}
 	err = discover.PowerOff(ctx, m.plan, n, o.PowerKey, func() error {
+		if err := m.fresh(); err != nil {
+			return err
+		}
 		m.decision("approved cluster " + o.ClusterUID + " poweroff " + n.Name)
 		r.Phase = "ShuttingDown"
 		r.Pending = "poweroff " + n.Name

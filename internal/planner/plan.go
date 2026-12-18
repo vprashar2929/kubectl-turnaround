@@ -145,6 +145,8 @@ func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace boo
 		if !node.Cordoned {
 			p.Targets = append(p.Targets, run.Target{Kind: "Node", Name: name, UID: string(n.UID), Before: "false", After: "true"})
 			p.Changes = append(p.Changes, "cordon "+name)
+		} else {
+			p.Preserved = append(p.Preserved, run.Target{Kind: "Node", Name: name, UID: node.UID, Before: "true"})
 		}
 		e := h.Etcd
 		if cp {

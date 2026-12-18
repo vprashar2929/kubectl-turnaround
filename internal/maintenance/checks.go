@@ -338,6 +338,9 @@ func replicasReady(s discover.State) (bool, error) {
 		if d == nil {
 			continue
 		}
+		if !planner.ImagesMatch(pod.Spec, d.Spec.Template.Spec) {
+			return false, fmt.Errorf("%s/%s container images differ from the approved Deployment", pod.Namespace, pod.Name)
+		}
 		if planner.ClaimLayout(pod.Spec) != planner.ClaimLayout(d.Spec.Template.Spec) {
 			return false, fmt.Errorf("%s/%s claim mounts differ from the approved Deployment", pod.Namespace, pod.Name)
 		}

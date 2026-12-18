@@ -184,12 +184,7 @@ func (m *maintenance) recover(ctx context.Context) error {
 	if !o.ConfirmData || !o.ResumeSchedules {
 		return errors.New("confirm data and missed schedule review before release")
 	}
-	if err = m.wait(ctx, "workloads and mounts before schedule release", m.restored); err != nil {
-		return err
-	}
-	if err = m.health(ctx); err != nil {
-		return err
-	}
+	r.Next = "Keep traffic isolated. Resolve the failure and recheck data and missed Jobs before retrying recover --confirm-data --resume-schedules."
 	if err = m.restoreSchedules(ctx); err != nil {
 		return err
 	}
@@ -207,20 +202,24 @@ func (m *maintenance) checkBaseline(ctx context.Context, s discover.State) error
 	if err := m.fixed(s); err != nil {
 		problems = append(problems, err)
 	}
-	if planner.BudgetHash(s) != m.plan.BudgetHash {
-		problems = append(problems, errors.New("disruption budgets differ from the approved baseline"))
-	}
-	for _, op := range m.record.Execution.Operations {
+	for _, op := range slices.Concat(m.plan.Targets, m.plan.Preserved) {
 		if op.Kind == "Pod" {
 			continue
 		}
-		obj, value := current(s, op.Target)
+		obj, value := current(s, op)
 		if obj == nil {
 			problems = append(problems, fmt.Errorf("%s missing or replaced", op.Key()))
 			continue
 		}
-		if _, owned := obj.GetAnnotations()[run.Marker]; owned || value != op.Before || obj.GetDeletionTimestamp() != nil {
-			problems = append(problems, fmt.Errorf("%s expected %s without maintenance ownership, observed %s", op.Key(), op.Before, value))
+		if value != op.Before {
+			field := map[string]string{"Node": "unschedulable", "CronJob": "suspend", "Deployment": "replicas"}[op.Kind]
+			problems = append(problems, fmt.Errorf("%s spec.%s expected %s, observed %s", op.Key(), field, op.Before, value))
+		}
+		if _, owned := obj.GetAnnotations()[run.Marker]; owned {
+			problems = append(problems, fmt.Errorf("%s still has a maintenance marker", op.Key()))
+		}
+		if obj.GetDeletionTimestamp() != nil {
+			problems = append(problems, fmt.Errorf("%s is being deleted", op.Key()))
 		}
 	}
 	if ok, err := systemReady(s); err != nil {
@@ -238,10 +237,7 @@ func (m *maintenance) checkBaseline(ctx context.Context, s discover.State) error
 	} else if !ok {
 		problems = append(problems, errors.New("one or more Deployment replicas are not ready"))
 	}
-	problems = append(problems, checkMounts(s, false))
-	if url := m.plan.Inventory.HealthCheck; url != "" && discover.Health(ctx, url)/100 != 2 {
-		problems = append(problems, errors.New("application HTTPS health failed or unknown"))
-	}
+	problems = append(problems, checkMounts(s, false), m.releaseChecks(ctx, s))
 	return errors.Join(problems...)
 }
 
