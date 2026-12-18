@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: reader, namespace: orders}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: reviewer, namespace: orders}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: m1km-reader}
+rules:
+- apiGroups: [""]
+  resources: [namespaces]
+  resourceNames: [kube-system]
+  verbs: [get]
+- apiGroups: [""]
+  resources: [nodes, pods, persistentvolumes, persistentvolumeclaims, replicationcontrollers]
+  verbs: [list]
+- apiGroups: [apps]
+  resources: [deployments, replicasets, statefulsets, daemonsets]
+  verbs: [list]
+- apiGroups: [batch]
+  resources: [jobs, cronjobs]
+  verbs: [list]
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  verbs: [list]
+- apiGroups: [autoscaling]
+  resources: [horizontalpodautoscalers]
+  verbs: [list]
+- apiGroups: [policy]
+  resources: [poddisruptionbudgets]
+  verbs: [list]
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [validatingwebhookconfigurations, mutatingwebhookconfigurations]
+  verbs: [list]
+- apiGroups: [apiextensions.k8s.io]
+  resources: [customresourcedefinitions]
+  verbs: [list]
+- nonResourceURLs: ["/readyz"]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: m1km-reader}
+roleRef: {kind: ClusterRole, name: m1km-reader, apiGroup: rbac.authorization.k8s.io}
+subjects: [{kind: ServiceAccount, name: reader, namespace: orders}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: m1km-reviewer}
+rules:
+- apiGroups: [""]
+  resources: [namespaces]
+  resourceNames: [kube-system]
+  verbs: [get]
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [patch]
+- apiGroups: [""]
+  resources: [pods/eviction]
+  verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: m1km-reviewer}
+roleRef: {kind: ClusterRole, name: m1km-reviewer, apiGroup: rbac.authorization.k8s.io}
+subjects: [{kind: ServiceAccount, name: reviewer, namespace: orders}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: m1km-reviewer, namespace: orders}
+rules:
+- apiGroups: [apps]
+  resources: [deployments]
+  resourceNames: [web, parked]
+  verbs: [patch]
+- apiGroups: [batch]
+  resources: [cronjobs]
+  resourceNames: [paused, nightly]
+  verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: m1km-reviewer, namespace: orders}
+roleRef: {kind: Role, name: m1km-reviewer, apiGroup: rbac.authorization.k8s.io}
+subjects: [{kind: ServiceAccount, name: reviewer, namespace: orders}]

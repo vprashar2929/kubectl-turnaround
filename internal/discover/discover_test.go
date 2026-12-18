@@ -1,0 +1,143 @@
+package discover
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/vprashar2929/kubectl-turnaround/internal/inventory"
+	auth "k8s.io/api/authorization/v1"
+)
+
+func TestReadOnlyAPI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("discovery attempted %s %s", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/readyz":
+			_, _ = fmt.Fprint(w, "ok")
+		case "/api/v1/namespaces/kube-system":
+			_, _ = fmt.Fprint(w, `{"metadata":{"uid":"identity"}}`)
+		case "/api/v1/pods":
+			http.Error(w, "sensitive server detail", http.StatusForbidden)
+		default:
+			_, _ = fmt.Fprint(w, `{"items":[]}`)
+		}
+	}))
+	defer server.Close()
+	c := &client{hc: server.Client(), endpoint: server.URL}
+	s := State{}
+	s.cluster(t.Context(), c)
+	if s.Namespace.UID != "identity" || len(s.Issues) != 1 || !strings.Contains(s.Issues[0].Reason, "403") {
+		t.Fatal(s.Namespace.UID, s.Issues)
+	}
+	b, _ := json.Marshal(s.Issues)
+	if strings.Contains(string(b), "sensitive") {
+		t.Fatal("leaked response")
+	}
+	if c.request(t.Context(), "/api/v1/nodes", &auth.SelfSubjectAccessReview{}, nil) == nil {
+		t.Fatal("accepted mutation path")
+	}
+}
+
+func TestMissingIdentity(t *testing.T) {
+	s := State{}
+	s.inspect(t.Context(), inventory.Inventory{}, t.TempDir()+"/absent")
+	if len(s.Issues) != 1 {
+		t.Fatal("missing key passed")
+	}
+}
+
+func TestExecutionReviewErrors(t *testing.T) {
+	// Never use a live kubeconfig. Exercise the actual execution client with
+	// a private test CA and enforce the only two permitted request shapes.
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/namespaces/kube-system":
+			_, _ = fmt.Fprint(w, `{"metadata":{"uid":"cluster"}}`)
+		case "POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+			var review auth.SelfSubjectAccessReview
+			if err := json.NewDecoder(r.Body).Decode(&review); err != nil || review.Spec.ResourceAttributes == nil {
+				t.Error("invalid review")
+				http.Error(w, "invalid", 400)
+				return
+			}
+			a := review.Spec.ResourceAttributes
+			switch {
+			case a.Verb == "patch" && a.Resource == "nodes":
+				_, _ = fmt.Fprint(w, `{"status":{"allowed":true,"evaluationError":"sensitive authorizer detail"}}`)
+			case a.Verb == "create" && a.Resource == "pods" && a.Subresource == "eviction":
+				_, _ = fmt.Fprint(w, `{"status":{"allowed":true,"denied":true}}`)
+			case a.Verb == "patch" && a.Group == "apps" && a.Resource == "deployments" && a.Namespace == "orders" && a.Name == "web":
+				_, _ = fmt.Fprint(w, `{"status":{"allowed":true}}`)
+			default:
+				t.Error("unexpected access review")
+			}
+		default:
+			t.Error("unexpected request", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", 400)
+		}
+	}))
+	defer server.Close()
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	path := filepath.Join(t.TempDir(), "reviewer")
+	cfg := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: test
+  cluster:
+    server: %s
+    certificate-authority-data: %s
+users: [{name: reviewer, user: {token: test}}]
+contexts: [{name: test, context: {cluster: test, user: reviewer}}]
+current-context: test
+`, server.URL, base64.StdEncoding.EncodeToString(cert))
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	inv := inventory.Inventory{Workloads: []inventory.Workload{{Namespace: "orders", Name: "web", Kind: "Deployment"}}}
+	inv.Kubernetes.Context = "test"
+	inv.Kubernetes.APIEndpoint = server.URL
+	s := State{CAHash: fmt.Sprintf("%x", sha256.Sum256(cert))}
+	s.Namespace.UID = "cluster"
+	s.permissions(t.Context(), inv, path)
+	if len(s.Issues) != 2 || !strings.Contains(s.Issues[0].Resource, "nodes") || !strings.Contains(s.Issues[1].Reason, "eviction") || strings.Contains(fmt.Sprint(s.Issues), "sensitive") {
+		t.Fatal(s.Issues)
+	}
+}
+
+func TestHealthStatus(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "" {
+			t.Error("unexpected health request")
+		}
+		switch r.URL.Path {
+		case "/ok":
+			w.WriteHeader(http.StatusNoContent)
+		case "/redirect":
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		case "/denied":
+			http.Error(w, "sensitive body", http.StatusForbidden)
+		default:
+			t.Error("unexpected URL")
+		}
+	}))
+	defer server.Close()
+	for path, want := range map[string]int{"/ok": 204, "/redirect": 302, "/denied": 403} {
+		if got := healthStatus(t.Context(), server.URL+path, server.Client().Transport); got != want {
+			t.Fatalf("%s: %d", path, got)
+		}
+	}
+	if healthStatus(t.Context(), "http://example.invalid", server.Client().Transport) != 0 {
+		t.Fatal("insecure probe")
+	}
+}

@@ -1,0 +1,20 @@
+/.lab
+/bin/
+*.db
+*.db-*
+*.db.partial
+*.db.*.lock
+*.sqlite*
+.DS_Store
+
+# Private inputs named in the README
+/reader.conf
+/reviewer.conf
+/inventory.yaml
+/evidence.json
+
+# Local project notes
+/*-implementation-plan.md
+/*-mvp.md
+/*-research.md
+/docs/milestone-*-review.md

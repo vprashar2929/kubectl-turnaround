@@ -1,0 +1,319 @@
+// Package maintenance rehearses an approved outage while every machine stays on.
+package maintenance
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/vprashar2929/kubectl-turnaround/internal/discover"
+	"github.com/vprashar2929/kubectl-turnaround/internal/journal"
+	"github.com/vprashar2929/kubectl-turnaround/internal/planner"
+	"github.com/vprashar2929/kubectl-turnaround/internal/run"
+)
+
+type Options struct {
+	Journal, ID, Actor, Approve, SnapshotKey string
+	Downtime                                 []string
+	Encrypted, Isolated, ResumeSchedules     bool
+	Evidence                                 run.Evidence
+	Access                                   discover.Options
+}
+
+type maintenance struct {
+	opts   Options
+	record *run.Record
+	plan   run.Plan
+	store  *journal.Store
+	writer *discover.Writer
+}
+
+func (m *maintenance) save() error {
+	m.record.Execution.Updated = time.Now().UTC()
+	return m.store.Checkpoint(m.record)
+}
+
+func (m *maintenance) decision(action string) {
+	x := m.record.Execution
+	x.Decisions = append(x.Decisions, run.Decision{Actor: m.opts.Actor, Action: action, At: time.Now().UTC()})
+}
+
+// Run keeps one cluster lock from the fresh journal read through the final
+// observation. A paused run retains its last checkpoint and pending operation.
+func Run(ctx context.Context, mode string, o Options) (*run.Record, error) {
+	if id, err := hex.DecodeString(o.ID); err != nil || len(id) != 12 {
+		return nil, errors.New("valid --run required")
+	}
+	if _, err := os.Stat(o.Journal); err != nil {
+		return nil, err
+	}
+	j, err := journal.Open(o.Journal, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = j.Close() }()
+	r, unlock, err := j.Begin(o.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	p := r.Report.Plan
+	if p.Fixed == "" || p.Inventory.Validate() != nil || r.Report.Digest == "" || len(r.Report.Blockers) != 0 {
+		return nil, errors.New("a new unblocked plan is required")
+	}
+	check := r.Report
+	check.Finish()
+	if check.Digest != r.Report.Digest {
+		return nil, errors.New("saved plan digest mismatch")
+	}
+	if r.Execution != nil {
+		if len(r.Execution.Operations) != len(p.Targets) {
+			return nil, errors.New("inconsistent operation journal")
+		}
+		for i, op := range r.Execution.Operations {
+			if op.State != "" && r.Execution.Snapshot == nil {
+				return nil, errors.New("missing snapshot record for started operation")
+			}
+			if op.Target != p.Targets[i] {
+				return nil, errors.New("operation target differs from approved plan")
+			}
+		}
+	} else if r.Phase != "Planned" {
+		return nil, errors.New("missing execution state")
+	}
+	m := maintenance{opts: o, record: r, plan: p, store: j}
+	switch mode {
+	case "prepare":
+		if r.Phase != "Planned" && r.Phase != "Preparing" && r.Phase != "ReadyForShutdown" {
+			return nil, errors.New("cannot prepare in this phase")
+		}
+		if err = m.approvals(); err != nil {
+			return nil, err
+		}
+	case "abort":
+		if r.Phase != "Preparing" && r.Phase != "ReadyForShutdown" && r.Phase != "Aborting" {
+			return nil, errors.New("abort requires an ongoing rehearsal before shutdown")
+		}
+	default:
+		return nil, errors.New("unsupported operation")
+	}
+	m.writer, err = discover.OpenWriter(ctx, p, o.Access.ExecutionConfig)
+	if err != nil {
+		return nil, err
+	}
+	if r.Execution != nil {
+		r.Execution.LastError = ""
+	}
+	if mode == "prepare" {
+		err = m.prepare(ctx)
+	} else {
+		err = m.abort(ctx)
+	}
+	if err != nil && r.Execution != nil {
+		r.Execution.LastError = err.Error()
+		if saveErr := m.save(); saveErr != nil {
+			return nil, errors.Join(err, saveErr)
+		}
+	}
+	return r, err
+}
+
+func (m *maintenance) approvals() error {
+	o := m.opts
+	if o.Approve != m.record.Report.Digest || o.Approve == "" {
+		return errors.New("--approve must match the saved plan digest")
+	}
+	slices.Sort(o.Downtime)
+	if !slices.Equal(o.Downtime, m.plan.Downtime) {
+		return errors.New("--approve-downtime required exactly once for each listed Deployment")
+	}
+	if !o.Isolated || !o.Encrypted {
+		return errors.New("confirm traffic, writer and reconciler isolation and encrypted storage")
+	}
+	if o.SnapshotKey == "" || o.SnapshotKey == o.Access.Key {
+		return errors.New("use a separate --snapshot-identity")
+	}
+	slices.SortFunc(o.Evidence.Backups, func(a, b run.Backup) int { return strings.Compare(a.Claim, b.Claim) })
+	if !reflect.DeepEqual(m.plan.Evidence, o.Evidence) {
+		return errors.New("backup evidence changed, create a new plan")
+	}
+	return m.fresh()
+}
+
+func (m *maintenance) fresh() error {
+	now := time.Now()
+	if !m.plan.RestartBy.After(now) {
+		return errors.New("reviewed restart deadline passed")
+	}
+	for _, b := range m.plan.Evidence.Backups {
+		if b.Finished.After(now) || now.Sub(b.Finished) > m.plan.Inventory.MaxDataBackupAge {
+			return fmt.Errorf("stale data backup for %s", b.Claim)
+		}
+	}
+	return nil
+}
+
+func (m *maintenance) replan(ctx context.Context) error {
+	p := m.plan
+	s := discover.Collect(ctx, p.Inventory, m.opts.Access)
+	r := planner.Build(p.Inventory, s, m.opts.Evidence, time.Now(), p.RestartBy)
+	if len(r.Blockers) > 0 {
+		return fmt.Errorf("%s: %s", r.Blockers[0].Resource, r.Blockers[0].Reason)
+	}
+	if r.Digest != m.record.Report.Digest {
+		return errors.New("live plan changed, no patch permitted")
+	}
+	if err := validateOwnership(m.record.ID, s, m.record.Execution.Operations); err != nil {
+		return err
+	}
+	return checkMounts(s, false)
+}
+
+func (m *maintenance) prepare(ctx context.Context) error {
+	r := m.record
+	if r.Phase == "ReadyForShutdown" {
+		r.Phase = "Preparing"
+		r.Next = "Recheck the drain or abort before any further action."
+		if err := m.save(); err != nil {
+			return err
+		}
+	}
+	if r.Phase == "Planned" {
+		if err := checkStore(m.opts.Journal, m.plan.Inventory.SnapshotStore); err != nil {
+			return err
+		}
+		x := &run.Execution{}
+		for _, target := range m.plan.Targets {
+			x.Operations = append(x.Operations, run.Operation{Target: target})
+		}
+		r.Execution = x
+		if err := m.replan(ctx); err != nil {
+			r.Execution = nil
+			return err
+		}
+		m.decision("approved " + m.opts.Approve + " and downtime for " + strings.Join(m.opts.Downtime, ", ") + "; confirmed encrypted store")
+		r.Phase = "Preparing"
+		r.Next = "Resolve any blocker and repeat prepare or abort. Keep hosts running."
+		if err := m.save(); err != nil {
+			return err
+		}
+	} else if r.Execution.Snapshot == nil {
+		if err := m.replan(ctx); err != nil {
+			return err
+		}
+	}
+	if err := m.snapshot(ctx); err != nil {
+		return err
+	}
+	// A durable intent alone does not prove that the first write landed.
+	// If it did not, the complete preflight still applies on retry.
+	started := false
+	for _, op := range r.Execution.Operations {
+		if op.State == "" {
+			continue
+		}
+		started = true
+		if op.State == "Applying" {
+			s, err := m.observe(ctx)
+			if err != nil {
+				return err
+			}
+			_, value := current(s, op.Target)
+			started = value == op.After
+		}
+		break
+	}
+	if !started {
+		if err := m.replan(ctx); err != nil {
+			return err
+		}
+		m.decision("confirmed isolation of traffic, writers and reconcilers")
+		if err := m.save(); err != nil {
+			return err
+		}
+	}
+	if err := m.patches(ctx, "CronJob", false); err != nil {
+		return err
+	}
+	if err := m.wait(ctx, "active Jobs and Pod cleanup", m.jobsCleared); err != nil {
+		return err
+	}
+	if err := m.patches(ctx, "Deployment", false); err != nil {
+		return err
+	}
+	if err := m.wait(ctx, "writer exit, Job cleanup and NFS release", m.released); err != nil {
+		return err
+	}
+	if err := m.patches(ctx, "Node", false); err != nil {
+		return err
+	}
+	if err := m.drain(ctx); err != nil {
+		return err
+	}
+	r.Phase = "ReadyForShutdown"
+	r.Checkpoint = "all drains verified"
+	r.Next = "Rehearsal only. Run abort to restore the baseline. Power-off is unavailable."
+	return m.save()
+}
+
+func (m *maintenance) abort(ctx context.Context) error {
+	r := m.record
+	if r.Phase != "Aborting" {
+		m.decision("cancel preparation")
+		r.Phase = "Aborting"
+		r.Next = "Resolve conflicts and repeat abort. Keep external traffic and writers isolated."
+		if err := m.save(); err != nil {
+			return err
+		}
+	}
+	if !slices.ContainsFunc(r.Execution.Operations, func(op run.Operation) bool { return op.State != "" }) {
+		// No write was ever issued. In particular a bad snapshot cannot
+		// strand this cluster behind an unfinishable active run.
+		if strings.HasPrefix(r.Pending, "snapshot ") {
+			if err := checkStore(m.opts.Journal, m.plan.Inventory.SnapshotStore); err != nil {
+				return err
+			}
+			if err := os.Remove(m.snapshotPath() + ".partial"); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			r.Execution.Snapshot = nil
+		}
+		r.Phase, r.Checkpoint, r.Pending = "Aborted", "cancelled before Kubernetes writes", ""
+		r.Next = "Review any snapshot artifacts and create a fresh plan."
+		return m.save()
+	}
+	// Uncordon before waiting for evicted system Pods to return. A cancellation
+	// never sends another eviction and never replays the forward patch.
+	if err := m.patches(ctx, "Node", true); err != nil {
+		return err
+	}
+	if err := m.wait(ctx, "system dependencies", m.reconcileEvictions); err != nil {
+		return err
+	}
+	if err := m.patches(ctx, "Deployment", true); err != nil {
+		return err
+	}
+	if err := m.wait(ctx, "workloads, health and remount", m.restored); err != nil {
+		return err
+	}
+	if url := m.plan.Inventory.HealthCheck; url != "" && discover.Health(ctx, url)/100 != 2 {
+		return errors.New("restored application HTTPS check failed, schedules remain held")
+	}
+	if err := m.patches(ctx, "CronJob", true); err != nil {
+		return err
+	}
+	if err := m.wait(ctx, "restored baseline", m.restored); err != nil {
+		return err
+	}
+	r.Phase = "Aborted"
+	r.Checkpoint = "restored baseline verified"
+	r.Pending = ""
+	r.Next = "Verify application data before manually restoring traffic and reconcilers."
+	return m.save()
+}

@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: orders}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: orders-data}
+spec:
+  capacity: {storage: 128Mi}
+  volumeMode: Filesystem
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions: [nfsvers=4.1]
+  csi:
+    driver: nfs.csi.k8s.io
+    volumeHandle: "LAB_HUB#/srv/m1km#orders"
+    volumeAttributes: {server: LAB_HUB, share: /srv/m1km}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data, namespace: orders}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeName: orders-data
+  storageClassName: ""
+  resources: {requests: {storage: 128Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: orders}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: orders}}
+  template:
+    metadata: {labels: {app: orders}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 65534, runAsGroup: 65534, runAsNonRoot: true}
+      containers:
+      - name: web
+        image: busybox:1.36
+        command: [sh, -ec, "echo ok > /data/health && exec httpd -f -p 8080 -h /data"]
+        volumeMounts: [{name: data, mountPath: /data}]
+        readinessProbe: {httpGet: {path: /health, port: 8080}}
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: data}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: orders, namespace: orders}
+spec:
+  selector: {app: orders}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: parked, namespace: orders}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: parked}}
+  template:
+    metadata: {labels: {app: parked}}
+    spec:
+      containers: [{name: parked, image: busybox:1.36, command: ["true"]}]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly, namespace: orders}
+spec:
+  schedule: "1 0 * * *"
+  startingDeadlineSeconds: 60
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{name: nightly, image: busybox:1.36, command: ["true"]}]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: paused, namespace: orders}
+spec:
+  schedule: "2 0 * * *"
+  suspend: true
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{name: paused, image: busybox:1.36, command: ["true"]}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: web, namespace: orders}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: orders}}

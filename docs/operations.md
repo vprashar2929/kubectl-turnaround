@@ -1,0 +1,66 @@
+# Rehearsing a maintenance window
+
+Use a dedicated management host that stays available when the cluster API and DNS are down. Keep the journal on encrypted persistent storage. Every operator working on the same cluster must use the same journal. Its default path is `~/.kube-maintenance/runs.db`. Set `--journal` on every command if you choose a different path.
+
+For the included Lima lab, use the [lab guide](../test/lab/README.md). The examples below explain how to supply your own inputs for a matching lab.
+
+## Plan inputs
+
+For a disposable kubeadm cluster matching the [tested layout](../README.md#supported-lab), adapt the [inventory example](../examples/inventory.yaml) to your three control planes and two workers. Save your copy as `inventory.yaml` outside the repository. The CLI checks all namespaces and only scales or suspends the listed application workloads. Set `RESTART_BY` to the latest expected restart time in RFC 3339 format. Run the command from your private inputs directory.
+
+```sh
+kubectl turnaround plan -f inventory.yaml --evidence evidence.json \
+  --kubeconfig reader.conf --execution-kubeconfig reviewer.conf \
+  --identity /absolute/path/to/inspection-key --restart-by "$RESTART_BY" \
+  --journal /absolute/path/to/runs.db
+```
+
+- **Cluster access.** Both trusted kubeconfigs must contain the inventory context, endpoint and CA. Use static credentials. The reader lists resources across namespaces. During planning the execution identity is used for a cluster identity check and [SelfSubjectAccessReview](https://kubernetes.io/docs/reference/access-authn-authz/authorization/) requests to assess future permissions. These reviews do not persist resources. Inspect the [lab roles](../test/lab/access.yaml) before using them. During rehearsal this identity can patch approved fields and submit Pod evictions. Protect its short-lived credential.
+- **Host access.** Pin Ed25519 SSH host keys against the direct management IPs. Install `turnaround-helper` with a dedicated SSH key restricted to `inspect-v1`. The [lab installer](../test/lab/helper.sh) shows its restricted sudo rule. Confirm console access independently. Place compatible `etcdctl` on the control planes and `etcdutl` in the management host's PATH. Use a separate forced `snapshot-v1` key on control planes. Anyone able to export the etcd database can read cluster secrets. Use the current helper on all five hosts. It verifies the NFS source and the kubeadm lab’s default kubelet CSI path for the exact Pod UID and PV. Upgrade between rehearsals and create a fresh plan. An older helper that cannot attest to the static Pod manifest set will block planning.
+- **Evidence.** Supply an attestation for the reviewed cluster and one successful backup reference per bound claim. Replace the example values below with the actual UIDs, reference and completion time. The example assumes a claim named `data` in namespace `demo`. An opaque reference identifies a backup managed outside the CLI. Never include credentials, signed URLs or the backup data. The CLI checks identity, timestamp and age. It cannot prove that a backup will restore or independently establish every external dependency.
+
+```json
+{
+  "ClusterUID": "uid-of-kube-system",
+  "ConsoleChecked": true,
+  "FixedMembership": true,
+  "NoExternalReconcilers": true,
+  "Backups": [
+    {
+      "Claim": "demo/data",
+      "VolumeUID": "uid-of-the-bound-persistent-volume",
+      "Reference": "demo-backup-42",
+      "Finished": "2026-12-17T14:00:00Z"
+    }
+  ]
+}
+```
+
+## Rehearse and cancel
+
+Use the [step-by-step lab procedure](../test/lab/README.md#rehearse-and-cancel) for this repository. A rehearsal interrupts service. Only proceed after reviewing the complete plan, confirming the application backup and isolating external traffic, writers and reconcilers. The snapshot directory must be private on a different filesystem from the journal. The operator confirms encryption and custody. The CLI checks the mount separation and permissions.
+
+- Supply the exact digest and each named downtime approval to `prepare`. It rechecks the live plan before the snapshot and again before starting changes. Snapshot transfer integrity and readability do not establish restorability.
+- `ReadyForShutdown` is the end of the rehearsal. Keep hosts and storage running. Use `abort` to reverse owned changes. The original cordons, zero counts and paused schedules stay in place. Expect new Pod identities.
+- Without `--resume-schedules`, abort pauses when an owned schedule needs a decision. Check the application data and review missed executions. Unsuspending a CronJob can start missed Jobs immediately. Repeat `abort` with `--resume-schedules` only after accepting that risk.
+- After an interruption, inspect `status --offline --run "$RUN_ID"` with the same journal. Resolve the reported cause and retry the same command and run. During preparation you can also choose `abort`. Once abort starts, only continue abort. Never remove the `maintenance.kubernetes.local/run` annotation to bypass a conflict. The default per-invocation deadline is five minutes, adjustable with `--timeout`.
+
+If a Job finishes during preparation and retains a Pod outside the approved plan, cancel and create a fresh plan to review its UID. If eviction delivery is uncertain, abort keeps the writer held while the request can still affect the original Pod. Inspect its identity, version and disruption status. Retry abort once Kubernetes resolves the operation. Never force-delete a Pod or remove a budget to advance the run.
+
+### Interpreting results
+
+| Exit | Meaning |
+|---|---|
+| 0 | The requested command succeeded. Check the saved phase when reading status. |
+| 1 | Input or journal error, refused change, timeout or outstanding decision. Check the last checkpoint and pending operation. |
+| 2 | Planning found blockers. The inspection is saved without an approval digest. Resolve the cause and create a new plan. |
+
+An optional `healthCheck` uses the management host’s HTTPS trust store and sends no Kubernetes credentials. A direct 2xx result is recorded in the baseline. Redirects, untrusted certificates and failed requests block planning.
+
+Direct scale-down can bypass disruption budgets. Review the downtime list separately from eviction blockers. The digest covers material intent, identity and evidence and excludes observation time and changing Lease timestamps. Pod replacement or a change to its spec or labels requires a fresh review. Earlier journal records remain readable. Create a new plan before relying on the revised checks. The local journal checksum detects accidental corruption. Rely on filesystem permissions to protect it from tampering.
+
+## Limitations
+
+The planner supports the tested kubeadm layout with CoreDNS, kube-proxy, Flannel and the NFS CSI node driver. It conservatively blocks unfamiliar components, CRDs, HPAs, unclassified workloads and potentially relevant fail-closed webhooks. This can flag a webhook even if its selectors would exclude the request. Turnaround checks the saved kubelet timers and effective systemd delay, reports short-lived host certificates and checks for free space of twice the observed etcd database size for each future copy. It cannot guarantee graceful shutdown, simulate every eviction or predict admission outcomes.
+
+No cluster credentials, raw manifests or probe bodies are required for status. The journal contains infrastructure metadata and backup references. Keep the private lab directory, binaries, logs, keys, tokens, run databases and backups out of source control.

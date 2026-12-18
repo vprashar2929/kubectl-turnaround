@@ -1,0 +1,30 @@
+version: 1
+cluster: kubeadm-lab
+kubernetes:
+  context: kubeadm-lab
+  apiEndpoint: https://api.lab.example:6443
+datastore:
+  type: stacked-etcd
+machine:
+  type: ssh-systemd
+  user: maintenance
+  knownHostsFile: /etc/turnaround/known_hosts
+controlPlanes:
+  cp-1: 192.0.2.11
+  cp-2: 192.0.2.12
+  cp-3: 192.0.2.13
+workers:
+  worker-1: 192.0.2.21
+  worker-2: 192.0.2.22
+snapshotStore: /mnt/off-cluster/encrypted/etcd
+maxDataBackupAge: 4h
+workloads:
+  - namespace: demo
+    kind: Deployment
+    name: web
+    action: scaleToZero
+  - namespace: demo
+    kind: CronJob
+    name: nightly
+    action: suspend
+healthCheck: https://demo.lab.example/health
