@@ -31,7 +31,7 @@ func (m *maintenance) observe(ctx context.Context, offline ...string) (discover.
 			return discover.State{}, err
 		}
 	}
-	s := discover.Observe(ctx, p.Inventory, m.opts.Access, offline...)
+	s := m.access.Observe(ctx, offline...)
 	if err := planner.CheckHosts(p, s, time.Now(), restoring, offline...); err != nil {
 		return s, err
 	}

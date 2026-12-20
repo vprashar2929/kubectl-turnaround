@@ -108,6 +108,34 @@ func evaluate(i inventory.Inventory, s discover.State, e run.Evidence) run.Repor
 	return Build(i, s, e, now, now.Add(time.Hour))
 }
 
+func TestInspectionWithoutHosts(t *testing.T) {
+	i, s, e := fixture()
+	delete(s.Hosts, "n4")
+	partial := evaluate(i, s, e)
+	if partial.Digest != "" || len(partial.Plan.Nodes) != 5 || partial.Plan.Nodes[3].Address != "" || partial.Plan.Nodes[4].Address == "" {
+		t.Fatal("a missing host inspection must keep the node visible and unverified")
+	}
+	s.Hosts = nil
+	s.Deployments[1].Spec.Replicas = new(int32(3))
+	s.Pods = append(s.Pods, core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "orders", Name: "manual"}, Status: core.PodStatus{Phase: core.PodRunning}})
+	s.Jobs = []batch.Job{{ObjectMeta: meta.ObjectMeta{Namespace: "orders", Name: "export"}, Status: batch.JobStatus{Active: 1}}}
+	s.Context, s.APIEndpoint = "lab", "https://lab.example"
+	for _, inv := range []inventory.Inventory{{}, i} {
+		r := Build(inv, s, e, now, now.Add(time.Hour))
+		if r.Digest != "" || len(r.Blockers) == 0 || len(r.Plan.Targets) != 0 {
+			t.Fatal("unverified hosts allowed a maintenance plan")
+		}
+		if len(r.Plan.Nodes) != 5 || r.Plan.Nodes[0].Address != "" || r.Plan.Inventory.Kubernetes.APIEndpoint != s.APIEndpoint {
+			t.Fatal("expected API observations without inferred SSH addresses")
+		}
+		for _, want := range []string{"orders/Deployment/web ready=1/3", "orders/Job/export activePods=1", "orders/Pod/manual standalone phase=Running"} {
+			if !slices.Contains(r.Impact, want) {
+				t.Error("missing from inspection", want)
+			}
+		}
+	}
+}
+
 func TestDeterministicReview(t *testing.T) {
 	i, s, e := fixture()
 	first := evaluate(i, s, e)

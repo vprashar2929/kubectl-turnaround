@@ -19,11 +19,21 @@ kubectl turnaround plan --help
 
 These commands work without a cluster. You can also run `bin/kubectl-turnaround` directly.
 
+## Inspect a cluster
+
+From a laptop or management VM with a trusted kubeconfig, run the following against your current context.
+
+```sh
+kubectl turnaround plan
+```
+
+Use `--context NAME` for one invocation or `--kubeconfig FILE` to select one file. Check the displayed context, API endpoint and `kube-system` UID. This first inspection shows nodes, workloads and storage without SSH or changes to the cluster. It saves a **Blocked** run locally and exits **2**. Review the missing checks and [supply the remaining inputs](docs/operations.md#plan-inputs) to get a plan you can approve.
+
 ## How a maintenance window works
 
 | Command | Effect |
 | --- | --- |
-| `kubectl turnaround plan` | Inspect Kubernetes, the hosts, etcd and backup evidence. Save the expected downtime and any blockers locally. A blocked plan has no approval digest. |
+| `kubectl turnaround plan` | Inspect Kubernetes. With the full inputs, also check hosts, etcd, execution permissions and backup evidence. A blocked plan has no approval digest. |
 | `kubectl turnaround prepare` | Recheck the approved plan, export and check an etcd snapshot, suspend schedules, scale down approved writers, cordon nodes and drain eligible Pods. This interrupts service. |
 | `kubectl turnaround status --offline` | List active runs. Add `--run ID` for the last checkpoint and pending operation. No credentials or cluster connection are needed. |
 | `kubectl turnaround abort` | Before the first power request, reverse changes owned by this run, preserve prior cordons and replica counts, and check workload health and storage before resuming schedules. |

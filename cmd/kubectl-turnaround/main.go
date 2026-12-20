@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -45,7 +46,8 @@ Experimental. Currently validated on kubeadm-based lab clusters only.
 Production use is not yet recommended.
 
 Usage
-  kubectl turnaround plan     -f FILE --evidence FILE --restart-by RFC3339
+  kubectl turnaround plan     [--kubeconfig FILE] [--context NAME]
+                              [-f FILE --identity FILE --evidence FILE --restart-by RFC3339]
   kubectl turnaround status   --offline [--run ID]
   kubectl turnaround prepare  --run ID --approve DIGEST --evidence FILE
                               --snapshot-identity FILE --confirm-isolation
@@ -54,13 +56,15 @@ Usage
   kubectl turnaround shutdown --run ID --confirm-cluster UID
                               (--power-identity FILE | --confirm-off NODE)
   kubectl turnaround recover  --run ID [--confirm-off NODE]
-  kubectl turnaround verify   --run ID --kubeconfig FILE --identity FILE
+  kubectl turnaround verify   --run ID --identity FILE
 
 Prepare interrupts applications and DNS. Abort is only available before the
 first power request. Shutdown powers off one VM per request. Check its console
 before confirming. Start recovery from the journal before manual power-on.
 
-Plan, prepare and abort require --kubeconfig, --execution-kubeconfig and --identity.
+Start with plan to inspect the current context. Missing inputs block approval.
+Live commands use --kubeconfig, KUBECONFIG or ~/.kube/config and accept --context.
+Use --execution-kubeconfig for a separate execution identity if needed.
 All commands accept --journal PATH and --json. Run a command with --help for flags.`)
 		return 0, err
 	}
@@ -115,9 +119,10 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 			f.StringVar(&opts.SnapshotKey, "snapshot-identity", "", "dedicated forced-command snapshot SSH key")
 		}
 		f.StringVar(&o.Key, "identity", "", "dedicated SSH private key file")
-		f.StringVar(&o.Kubeconfig, "kubeconfig", "", "explicit read-only kubeconfig")
+		f.StringVar(&o.Kubeconfig, "kubeconfig", "", "use only this file (default KUBECONFIG or ~/.kube/config)")
+		f.StringVar(&o.Context, "context", "", "select a context for this command (default current-context)")
 		if mode != "verify" && mode != "shutdown" {
-			f.StringVar(&o.ExecutionConfig, "execution-kubeconfig", "", "kubeconfig for access reviews and approved changes")
+			f.StringVar(&o.ExecutionConfig, "execution-kubeconfig", "", "use this file's current context for reviews and approved changes (default selected credentials)")
 		}
 	}
 	if err := f.Parse(args[1:]); err != nil {
@@ -128,6 +133,15 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 	}
 	if f.NArg() != 0 {
 		return 1, errors.New("unexpected positional argument")
+	}
+	var empty string
+	f.Visit(func(v *flag.Flag) {
+		if v.Value.String() == "" && (v.Name == "context" || v.Name == "kubeconfig" || v.Name == "execution-kubeconfig") {
+			empty = v.Name
+		}
+	})
+	if empty != "" {
+		return 1, fmt.Errorf("--%s must not be empty", empty)
 	}
 	if *path == "" {
 		dir, err := os.UserHomeDir()
@@ -157,25 +171,26 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 			_, _ = fmt.Fprintln(writer, "No active local runs.")
 		}
 		for _, r := range records {
-			_, _ = fmt.Fprintf(writer, "%s  %s (%s)  %s  %s\n", r.ID, r.Report.Plan.Inventory.Cluster, r.Report.Plan.ClusterUID, r.Phase, r.Observed.Format(time.RFC3339))
+			target := r.Report.Plan.Inventory.Cluster
+			if target == "" {
+				target = fmt.Sprintf("context %q", cmp.Or(r.Report.Context, "unknown"))
+			}
+			_, _ = fmt.Fprintf(writer, "%s  %s (%s)  %s  %s\n", r.ID, target, cmp.Or(r.Report.Plan.ClusterUID, "unknown"), r.Phase, r.Observed.Format(time.RFC3339))
 		}
 		return 0, writer.Flush()
 	}
-	if mode == "verify" && (o.Kubeconfig == "" || o.Key == "") {
-		return 1, errors.New("verify requires --kubeconfig and --identity")
-	}
-	if (mode == "plan" || mode == "prepare" || mode == "abort") && (o.Kubeconfig == "" || o.ExecutionConfig == "" || o.Key == "") {
-		return 1, errors.New("explicit --kubeconfig, --execution-kubeconfig and --identity required")
+	if (mode == "verify" || mode == "prepare" || mode == "abort") && o.Key == "" {
+		return 1, fmt.Errorf("%s requires --identity", mode)
 	}
 	actor := fmt.Sprint(os.Getuid())
 	if u, err := user.Current(); err == nil {
 		actor = u.Username
 	}
 	var e run.Evidence
-	if mode == "plan" || mode == "prepare" {
-		if proof == "" {
-			return 1, errors.New("--evidence is required")
-		}
+	if mode == "prepare" && proof == "" {
+		return 1, errors.New("--evidence is required")
+	}
+	if proof != "" {
 		ef, err := os.Open(proof)
 		if err != nil {
 			return 1, err
@@ -216,17 +231,24 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 		}
 		return 0, nil
 	}
-	inv, err := inventory.Read(file)
-	if err != nil {
-		return 1, err
+	var inv inventory.Inventory
+	var restart time.Time
+	var err error
+	if file != "" {
+		inv, err = inventory.Read(file)
+		if err != nil {
+			return 1, err
+		}
 	}
-	restart, err := time.Parse(time.RFC3339, by)
-	if err != nil {
-		return 1, errors.New("expected --restart-by in RFC3339 format")
+	if by != "" {
+		restart, err = time.Parse(time.RFC3339, by)
+		if err != nil {
+			return 1, errors.New("expected --restart-by in RFC3339 format")
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	state := discover.Collect(ctx, inv, o)
+	state := discover.NewSession(inv, o).Collect(ctx)
 	now := time.Now().UTC()
 	record := run.Record{ID: fmt.Sprintf("%x", randomID()), Actor: actor, Observed: now, Report: planner.Build(inv, state, e, now, restart), Phase: "Planned", Checkpoint: "inspection", Next: "Review plan and downtime before prepare."}
 	code := 0
@@ -273,8 +295,15 @@ func printRecord(out io.Writer, r run.Record, machine bool) error {
 		r.Pending = "none"
 	}
 	p := r.Report.Plan
-	_, _ = fmt.Fprintf(writer, "Run %s  %s  %s (%s)\nObserved %s by %s  •  Last checkpoint: %s\n", r.ID, r.Phase, p.Inventory.Cluster, p.ClusterUID, r.Observed.Format(time.RFC3339), r.Actor, r.Checkpoint)
-	_, _ = fmt.Fprintf(writer, "Restart by %s  •  Pending intent: %s  •  Confirmations: %d\n", p.RestartBy.Format(time.RFC3339), r.Pending, len(r.Confirmations))
+	_, _ = fmt.Fprintf(writer, "Run %s  %s  %s (kube-system UID %s)\nObserved %s by %s  •  Last checkpoint: %s\n", r.ID, r.Phase, cmp.Or(p.Inventory.Cluster, "Kubernetes"), cmp.Or(p.ClusterUID, "unknown"), r.Observed.Format(time.RFC3339), r.Actor, r.Checkpoint)
+	if r.Report.Context != "" {
+		_, _ = fmt.Fprintf(writer, "Context %q  API %s\n", r.Report.Context, p.Inventory.Kubernetes.APIEndpoint)
+	}
+	restart := "unspecified"
+	if !p.RestartBy.IsZero() {
+		restart = p.RestartBy.Format(time.RFC3339)
+	}
+	_, _ = fmt.Fprintf(writer, "Restart by %s  •  Pending intent: %s  •  Confirmations: %d\n", restart, r.Pending, len(r.Confirmations))
 	if x := r.Execution; x != nil {
 		if v := x.Verification; v != nil {
 			_, _ = fmt.Fprintf(writer, "Verification %s  differences=%d\n", v.At.Format(time.RFC3339), len(v.Differences))
@@ -302,7 +331,21 @@ func printRecord(out io.Writer, r run.Record, machine bool) error {
 		_, _ = fmt.Fprintln(writer, "Observed etcd leader", r.Report.EtcdLeader)
 	}
 	for _, n := range p.Nodes {
-		_, _ = fmt.Fprintf(writer, "  %-24s %-16s cordoned=%t  member=%s\n", n.Name, n.Address, n.Cordoned, n.MemberID)
+		role := "worker"
+		if n.ControlPlane {
+			role = "control-plane"
+		}
+		host := cmp.Or(n.Address, "host unverified")
+		if n.MemberID != "" {
+			host += "  member=" + n.MemberID
+		}
+		_, _ = fmt.Fprintf(writer, "  %-24s %-13s cordoned=%t  %s\n", n.Name, role, n.Cordoned, host)
+	}
+	if len(r.Report.Impact) != 0 {
+		_, _ = fmt.Fprintln(writer, "A whole-cluster shutdown interrupts workloads and access to their volumes")
+		for _, v := range r.Report.Impact {
+			_, _ = fmt.Fprintln(writer, " ", v)
+		}
 	}
 	for _, b := range r.Report.Blockers {
 		_, _ = fmt.Fprintf(writer, "BLOCK  %s  %s  → %s\n", b.Resource, b.Reason, b.Remedy)

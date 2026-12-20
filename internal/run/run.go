@@ -62,6 +62,8 @@ type Plan struct {
 type Issue struct{ Resource, Reason, Remedy string }
 type Report struct {
 	Plan     Plan
+	Context  string   `json:",omitempty"`
+	Impact   []string `json:",omitempty"`
 	Blockers []Issue
 	Digest   string
 	// The current leader is evidence for the operator, not a fixed target.

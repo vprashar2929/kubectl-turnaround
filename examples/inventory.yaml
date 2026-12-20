@@ -1,5 +1,6 @@
 version: 1
 cluster: kubeadm-lab
+# Optional checks on the selected target. These values never switch contexts.
 kubernetes:
   context: kubeadm-lab
   apiEndpoint: https://api.lab.example:6443
