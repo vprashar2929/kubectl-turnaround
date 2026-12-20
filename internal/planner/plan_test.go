@@ -291,17 +291,23 @@ func TestMultipleEvictionBudgets(t *testing.T) {
 
 func TestLiveScaleTargets(t *testing.T) {
 	i, s, e := fixture()
-	original := evaluate(i, s, e)
 	pod := webPod(&s)
+	pod.Spec.Containers = []core.Container{{Name: "app", Image: "app:v1"}}
+	s.Deployments[1].Spec.Template.Spec.Containers = slices.Clone(pod.Spec.Containers)
+	original := evaluate(i, s, e)
 	pod.UID = "replacement"
 	replaced := evaluate(i, s, e)
 	if original.Digest == "" || replaced.Digest == "" || original.Digest == replaced.Digest {
 		t.Error("Pod replacement must invalidate review")
 	}
-	pod.Spec.Containers = []core.Container{{Name: "app", Env: []core.EnvVar{{Name: "SECRET", Value: "private-sentinel"}}}}
+	pod.Spec.Containers[0].Env = []core.EnvVar{{Name: "SECRET", Value: "private-sentinel"}}
 	changed := evaluate(i, s, e)
 	if changed.Digest == "" || changed.Digest == replaced.Digest || strings.Contains(fmt.Sprint(changed), "private-sentinel") {
 		t.Error("live spec must be fingerprinted without retaining the body")
+	}
+	pod.Spec.Containers[0].Image = "app:v2"
+	if evaluate(i, s, e).Digest != "" {
+		t.Fatal("approved an image mismatch")
 	}
 }
 
@@ -341,4 +347,33 @@ func TestDaemonReplacementKeepsControllerAndPlacement(t *testing.T) {
 		return
 	}
 	t.Fatal("missing DaemonSet Pod")
+}
+
+// A stopped worker loses SSH and its Lease, but is still an approved node.
+// The last control-plane check must continue to require all three members.
+func TestLastControlPlaneCheck(t *testing.T) {
+	i, s, e := fixture()
+	p := Build(i, s, e, now, now.Add(time.Hour)).Plan
+	delete(s.Hosts, "n4")
+	s.Leases = slices.Delete(s.Leases, 3, 4)
+	if err := CheckHosts(p, s, now, false, "n4"); err != nil {
+		t.Fatal(err)
+	}
+	s.Nodes[3].Status.NodeInfo.BootID = "early-restart"
+	if err := CheckHosts(p, s, now, true, "n4"); err != nil {
+		t.Fatal(err)
+	}
+	if CheckHosts(p, s, now, false, "n4") == nil || CheckHosts(p, s, now, true) == nil {
+		t.Fatal("deferred the worker boot check outside the control-plane recovery stage")
+	}
+	s.Nodes[3].Status.NodeInfo.BootID = "n4"
+	s.Nodes[3].UID = "replacement"
+	if CheckHosts(p, s, now, false, "n4") == nil {
+		t.Fatal("replaced offline worker accepted")
+	}
+	s.Nodes[3].UID = "n4"
+	s.Hosts["n1"].Etcd.Healthy = false
+	if CheckHosts(p, s, now, false, "n4") == nil {
+		t.Fatal("two healthy members accepted")
+	}
 }

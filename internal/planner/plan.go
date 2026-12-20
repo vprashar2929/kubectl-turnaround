@@ -68,7 +68,7 @@ func Build(i inventory.Inventory, s discover.State, e run.Evidence, now, restart
 	return r
 }
 
-func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace bool) {
+func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace bool, offline ...string) {
 	p := &r.Plan
 	expected := p.Inventory.Hosts()
 	seen := map[string]bool{}
@@ -97,18 +97,24 @@ func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace boo
 		name := n.Name
 		_, cp := p.Inventory.ControlPlanes[name]
 		_, actual := n.Labels["node-role.kubernetes.io/control-plane"]
-		if expected[name] == "" || seen[name] || cp != actual || n.UID == "" {
+		if expected[name] == "" || seen[name] || cp != actual || n.UID == "" || n.DeletionTimestamp != nil {
 			r.Block(name, "unexpected node, identity or role", "correct the inventory and check for replacement")
 			continue
 		}
 		seen[name] = true
+		if slices.Contains(offline, name) {
+			// Keep checking node identity and role even when SSH and
+			// Lease renewal are deliberately unavailable.
+			p.Nodes = append(p.Nodes, run.Node{Name: name, UID: string(n.UID), Address: expected[name], ControlPlane: cp, MachineID: n.Status.NodeInfo.MachineID, BootID: n.Status.NodeInfo.BootID})
+			continue
+		}
 		ready := false
 		for _, c := range n.Status.Conditions {
 			if c.Type == core.NodeReady && c.Status == core.ConditionTrue {
 				ready = true
 			}
 		}
-		if dt := now.Sub(leases[name]); !ready || leaseOwner[name] != n.UID || dt > time.Minute || dt < -5*time.Second || n.DeletionTimestamp != nil {
+		if dt := now.Sub(leases[name]); !ready || leaseOwner[name] != n.UID || dt > time.Minute || dt < -5*time.Second {
 			r.Block(name, "not Ready or stale Lease", "restore the node and check clock synchronization")
 		}
 		h, ok := s.Hosts[name]
@@ -139,6 +145,8 @@ func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace boo
 		if !node.Cordoned {
 			p.Targets = append(p.Targets, run.Target{Kind: "Node", Name: name, UID: string(n.UID), Before: "false", After: "true"})
 			p.Changes = append(p.Changes, "cordon "+name)
+		} else {
+			p.Preserved = append(p.Preserved, run.Target{Kind: "Node", Name: name, UID: node.UID, Before: "true"})
 		}
 		e := h.Etcd
 		if cp {

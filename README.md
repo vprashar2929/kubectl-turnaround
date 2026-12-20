@@ -1,8 +1,8 @@
 # Turnaround
 
-Turnaround is a `kubectl` plugin for rehearsing a planned shutdown of an entire Kubernetes cluster. It checks what will go offline, saves the plan outside the cluster and records each change so another operator can inspect the run even when the API is unreachable.
+Turnaround is a `kubectl` plugin for planned whole-cluster shutdown and verified recovery. It checks what will go offline, saves the plan outside the cluster and records each change so another operator can inspect the run even when the API is unreachable.
 
-> **Experimental · Disposable kubeadm labs only.** Preparing a run takes applications and cluster DNS offline. Keep every host running, even at `ReadyForShutdown`. The current version can cancel a rehearsal. It cannot power off hosts or verify recovery after an outage.
+> **Experimental · Disposable kubeadm labs only.** Preparing a run takes applications and cluster DNS offline. The separate `shutdown` command powers off real machines. Keep the management host, load balancer, storage and VM console available throughout the outage.
 
 ## Build from source
 
@@ -17,14 +17,17 @@ kubectl turnaround plan --help
 
 These commands work without a cluster. You can also run `bin/kubectl-turnaround` directly.
 
-## How a rehearsal works
+## How a maintenance window works
 
 | Command | Effect |
 | --- | --- |
 | `kubectl turnaround plan` | Inspect Kubernetes, the hosts, etcd and backup evidence. Save the expected downtime and any blockers locally. A blocked plan has no approval digest. |
 | `kubectl turnaround prepare` | Recheck the approved plan, export and check an etcd snapshot, suspend schedules, scale down approved writers, cordon nodes and drain eligible Pods. This interrupts service. |
 | `kubectl turnaround status --offline` | List active runs. Add `--run ID` for the last checkpoint and pending operation. No credentials or cluster connection are needed. |
-| `kubectl turnaround abort` | Reverse changes owned by this run, preserve prior cordons and replica counts, and check workload health and storage before resuming schedules. |
+| `kubectl turnaround abort` | Before the first power request, reverse changes owned by this run, preserve prior cordons and replica counts, and check workload health and storage before resuming schedules. |
+| `kubectl turnaround shutdown` | Request one orderly host shutdown at a time, workers first. Independently confirm each VM off before advancing. |
+| `kubectl turnaround recover` | Start from the saved journal. Follow the manual power-on prompts and restore owned changes after the original cluster returns. |
+| `kubectl turnaround verify` | Use fresh read-only observations to check identity, readiness, scheduling, storage and workloads. A recovered partial outage stays distinct. |
 
 After an interruption, set `JOURNAL` to the original journal path and `RUN_ID` to the ID printed by `plan`. Check the observation time before relying on a saved result. Live health requires a fresh inspection.
 
@@ -32,7 +35,7 @@ After an interruption, set `JOURNAL` to the original journal path and `RUN_ID` t
 kubectl turnaround status --offline --journal "$JOURNAL" --run "$RUN_ID"
 ```
 
-All four commands support `--json`. Review application data and any missed Jobs before allowing schedules to resume. See the [operator guide](docs/operations.md) for required inputs, approvals, cancellation and exit codes.
+All seven commands support `--json`. Review application data and any missed Jobs before allowing schedules to resume. See the [operator guide](docs/operations.md) for required inputs, approvals, cancellation and exit codes.
 
 ## Supported lab
 
@@ -40,9 +43,7 @@ The tested layout has three kubeadm control planes with stacked etcd and two wor
 
 - [Build a disposable lab](test/lab/README.md#rebuild-from-fresh-guests) on an Apple Silicon Mac with Lima, five Kubernetes VMs and a separate load balancer and storage VM.
 - [Review the sample inventory](examples/inventory.yaml) and [access rules](test/lab/access.yaml) before planning.
-- [Rehearse and cancel](test/lab/README.md#rehearse-and-cancel) and check what the [validation runs established](test/lab/README.md#validation-results).
-
-The project goal is safe, planned, whole-cluster shutdown and verified recovery. Testing so far covers preparation and cancellation with the machines running.
+- [Rehearse and cancel](test/lab/README.md#rehearse-and-cancel) or [shut down and recover](test/lab/README.md#shut-down-and-recover). Read the [validation results and limitations](test/lab/README.md#validation-results).
 
 ## Contributing
 

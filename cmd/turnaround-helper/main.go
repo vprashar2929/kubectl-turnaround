@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,18 @@ func main() {
 	}
 	h := host.Observation{MachineID: read("/etc/machine-id"), BootID: read("/proc/sys/kernel/random/boot_id")}
 	switch os.Args[1] {
+	case "poweroff-v1":
+		if !powerRequest(os.Stdin, os.Stdout, h) {
+			os.Exit(1)
+		}
+		// Never trust the identity read before waiting for the request.
+		if h.MachineID != read("/etc/machine-id") || h.BootID != read("/proc/sys/kernel/random/boot_id") {
+			os.Exit(1)
+		}
+		if _, ok := command("/usr/bin/systemctl", "poweroff"); !ok {
+			os.Exit(1)
+		}
+		return
 	case "snapshot-v1":
 		if err := exportSnapshot(h); err != nil {
 			os.Exit(1)
@@ -79,6 +92,20 @@ func main() {
 	if json.NewEncoder(os.Stdout).Encode(h) != nil {
 		os.Exit(1)
 	}
+}
+
+// No command string, paths or systemctl options come from the client.
+func powerRequest(in io.Reader, out io.Writer, h host.Observation) bool {
+	if h.MachineID == "" || h.BootID == "" {
+		return false
+	}
+	if _, err := fmt.Fprintf(out, "poweroff-v1 %s %s\n", h.MachineID, h.BootID); err != nil {
+		return false
+	}
+	var req host.PowerRequest
+	dec := json.NewDecoder(io.LimitReader(in, 512))
+	dec.DisallowUnknownFields()
+	return dec.Decode(&req) == nil && dec.Decode(new(any)) == io.EOF && req.MachineID == h.MachineID && req.BootID == h.BootID
 }
 
 func read(path string) string {

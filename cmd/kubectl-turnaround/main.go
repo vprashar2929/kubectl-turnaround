@@ -1,4 +1,4 @@
-// kubectl-turnaround plans and rehearses whole-cluster maintenance.
+// kubectl-turnaround orchestrates planned whole-cluster maintenance.
 package main
 
 import (
@@ -38,7 +38,7 @@ func main() {
 
 func execute(ctx context.Context, args []string, out, stderr io.Writer) (int, error) {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" || args[0] == "-h" {
-		_, err := fmt.Fprintln(out, `Turnaround rehearses planned maintenance on a disposable kubeadm cluster.
+		_, err := fmt.Fprintln(out, `Turnaround orchestrates planned maintenance on a disposable kubeadm cluster.
 
 Usage
   kubectl turnaround plan     -f FILE --evidence FILE --restart-by RFC3339
@@ -47,19 +47,24 @@ Usage
                               --snapshot-identity FILE --confirm-isolation
                               --confirm-encrypted-store [--approve-downtime NS/Deployment/NAME]
   kubectl turnaround abort    --run ID [--resume-schedules]
+  kubectl turnaround shutdown --run ID --confirm-cluster UID
+                              (--power-identity FILE | --confirm-off NODE)
+  kubectl turnaround recover  --run ID [--confirm-off NODE]
+  kubectl turnaround verify   --run ID --kubeconfig FILE --identity FILE
 
-Prepare interrupts application traffic and cluster DNS. Keep every host running.
-Use abort to reverse changes made by this run. Host shutdown and cold recovery
-are unavailable.
+Prepare interrupts applications and DNS. Abort is only available before the
+first power request. Shutdown powers off one VM per request. Check its console
+before confirming. Start recovery from the journal before manual power-on.
 
 Plan, prepare and abort require --kubeconfig, --execution-kubeconfig and --identity.
 All commands accept --journal PATH and --json. Run a command with --help for flags.`)
 		return 0, err
 	}
 	mode := args[0]
-	mutating := mode == "prepare" || mode == "abort"
-	if !mutating && mode != "plan" && mode != "status" {
-		return 1, errors.New("supported commands are plan, status, prepare and abort")
+	switch mode {
+	case "plan", "status", "prepare", "abort", "shutdown", "recover", "verify":
+	default:
+		return 1, errors.New("unknown command, see kubectl turnaround --help")
 	}
 	f := flag.NewFlagSet("kubectl turnaround "+mode, flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -81,10 +86,22 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 			f.StringVar(&id, "run", "", "saved run ID")
 			f.DurationVar(&timeout, "timeout", 5*time.Minute, "deadline for this invocation")
 		}
-		if mode == "abort" {
+		switch mode {
+		case "abort", "recover":
 			f.BoolVar(&opts.ResumeSchedules, "resume-schedules", false, "resume owned schedules and accept possible missed Jobs after restoration")
-		} else {
+		case "prepare", "plan":
 			f.StringVar(&proof, "evidence", "", "operator attestation and backup JSON")
+		}
+		if mode == "shutdown" {
+			f.StringVar(&opts.ClusterUID, "confirm-cluster", "", "reviewed kube-system UID")
+			f.StringVar(&opts.PowerKey, "power-identity", "", "dedicated forced-command power-off SSH key")
+		}
+		if mode == "recover" || mode == "shutdown" {
+			f.StringVar(&opts.ConfirmOff, "confirm-off", "", "independently confirmed pending VM off in the console")
+		}
+		if mode == "recover" {
+			f.BoolVar(&opts.ConfirmData, "confirm-data", false, "confirmed original application data after recovery")
+			f.BoolVar(&opts.ConfirmExternal, "confirm-external", false, "confirmed approved traffic and reconciler state")
 		}
 		if mode == "prepare" {
 			f.StringVar(&opts.Approve, "approve", "", "exact saved plan digest")
@@ -95,7 +112,9 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 		}
 		f.StringVar(&o.Key, "identity", "", "dedicated SSH private key file")
 		f.StringVar(&o.Kubeconfig, "kubeconfig", "", "explicit read-only kubeconfig")
-		f.StringVar(&o.ExecutionConfig, "execution-kubeconfig", "", "kubeconfig for access reviews and approved changes")
+		if mode != "verify" && mode != "shutdown" {
+			f.StringVar(&o.ExecutionConfig, "execution-kubeconfig", "", "kubeconfig for access reviews and approved changes")
+		}
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		if err == flag.ErrHelp {
@@ -138,7 +157,10 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 		}
 		return 0, writer.Flush()
 	}
-	if o.Kubeconfig == "" || o.ExecutionConfig == "" || o.Key == "" {
+	if mode == "verify" && (o.Kubeconfig == "" || o.Key == "") {
+		return 1, errors.New("verify requires --kubeconfig and --identity")
+	}
+	if (mode == "plan" || mode == "prepare" || mode == "abort") && (o.Kubeconfig == "" || o.ExecutionConfig == "" || o.Key == "") {
 		return 1, errors.New("explicit --kubeconfig, --execution-kubeconfig and --identity required")
 	}
 	actor := fmt.Sprint(os.Getuid())
@@ -146,7 +168,7 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 		actor = u.Username
 	}
 	var e run.Evidence
-	if mode != "abort" {
+	if mode == "plan" || mode == "prepare" {
 		if proof == "" {
 			return 1, errors.New("--evidence is required")
 		}
@@ -166,7 +188,7 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 			}
 		}
 	}
-	if mutating {
+	if mode != "plan" {
 		if timeout <= 0 {
 			return 1, errors.New("--timeout must be positive")
 		}
@@ -175,7 +197,13 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 		defer cancel()
 		record, err := maintenance.Run(ctx, mode, opts)
 		if record != nil {
-			if printErr := printRecord(out, *record, *machine); printErr != nil {
+			var printErr error
+			if mode == "verify" {
+				printErr = printVerification(out, *record, *machine)
+			} else {
+				printErr = printRecord(out, *record, *machine)
+			}
+			if printErr != nil {
 				return 1, printErr
 			}
 		}
@@ -215,6 +243,23 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 }
 
 func randomID() []byte { var b [12]byte; rand.Read(b[:]); return b[:] }
+
+// Verification is a shareable comparison. Keep addresses, boot IDs, backup
+// locations, key paths and operator identities in the private journal.
+func printVerification(out io.Writer, r run.Record, machine bool) error {
+	v := r.Execution.Verification
+	if v == nil {
+		return errors.New("verification unavailable")
+	}
+	if machine {
+		return json.NewEncoder(out).Encode(struct {
+			ID, Phase string
+			*run.Verification
+		}{r.ID, r.Phase, v})
+	}
+	_, err := fmt.Fprintf(out, "Run %s  %s  checked at %s  passed=%t  differences=%d\n", r.ID, r.Phase, v.At.Format(time.RFC3339), v.Passed, len(v.Differences))
+	return err
+}
 func printRecord(out io.Writer, r run.Record, machine bool) error {
 	if machine {
 		return json.NewEncoder(out).Encode(r)
@@ -227,6 +272,12 @@ func printRecord(out io.Writer, r run.Record, machine bool) error {
 	_, _ = fmt.Fprintf(writer, "Run %s  %s  %s (%s)\nObserved %s by %s  •  Last checkpoint: %s\n", r.ID, r.Phase, p.Inventory.Cluster, p.ClusterUID, r.Observed.Format(time.RFC3339), r.Actor, r.Checkpoint)
 	_, _ = fmt.Fprintf(writer, "Restart by %s  •  Pending intent: %s  •  Confirmations: %d\n", p.RestartBy.Format(time.RFC3339), r.Pending, len(r.Confirmations))
 	if x := r.Execution; x != nil {
+		if v := x.Verification; v != nil {
+			_, _ = fmt.Fprintf(writer, "Verification %s  differences=%d\n", v.At.Format(time.RFC3339), len(v.Differences))
+			for _, d := range v.Differences {
+				_, _ = fmt.Fprintln(writer, " ", d)
+			}
+		}
 		_, _ = fmt.Fprintln(writer, "Last update", x.Updated.Format(time.RFC3339))
 		if a := x.Snapshot; a != nil {
 			_, _ = fmt.Fprintf(writer, "Snapshot %s from %s at %s revision=%d sha256=%s\n", a.Path, a.Source, a.At.Format(time.RFC3339), a.Revision, a.SHA256)

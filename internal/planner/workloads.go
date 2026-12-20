@@ -38,6 +38,14 @@ func controller(obj meta.Object) controllerID {
 	return controllerID{obj.GetNamespace(), o.APIVersion, o.Kind, o.Name, o.UID}
 }
 
+// Compare only the named image references. Pod admission adds other fields
+// such as generated service account mounts.
+func ImagesMatch(pod, template core.PodSpec) bool {
+	same := func(a, b core.Container) bool { return a.Name == b.Name && a.Image == b.Image }
+	return slices.EqualFunc(pod.Containers, template.Containers, same) &&
+		slices.EqualFunc(pod.InitContainers, template.InitContainers, same)
+}
+
 func inspectWorkloads(r *run.Report, s discover.State, now time.Time) {
 	p := &r.Plan
 	wanted := map[string]bool{}
@@ -76,7 +84,7 @@ func inspectWorkloads(r *run.Report, s discover.State, now time.Time) {
 	// Include both the intended template and the actual labels after admission.
 	scaled := map[string][]labels.Set{}
 	expectedPods := map[string]int32{}
-	layouts := map[string]string{}
+	templates := map[string]core.PodSpec{}
 	observedPods := map[string]int32{}
 	daemons := map[string]map[string]bool{}
 	nodes := map[string]types.UID{}
@@ -101,7 +109,7 @@ func inspectWorkloads(r *run.Report, s discover.State, now time.Time) {
 		}
 		owners[controllerID{d.Namespace, "apps/v1", "Deployment", d.Name, d.UID}] = k
 		expectedPods[k] = n
-		layouts[k] = ClaimLayout(d.Spec.Template.Spec)
+		templates[k] = d.Spec.Template.Spec
 		inspectVolumes(r, k, d.Namespace, d.Spec.Template.Spec.Volumes, claims)
 		p.Baseline = append(p.Baseline, fmt.Sprintf("%s uid=%s replicas=%d spec=%s", k, d.UID, n, fingerprint(d.Spec)))
 		if !system && n > 0 {
@@ -109,6 +117,8 @@ func inspectWorkloads(r *run.Report, s discover.State, now time.Time) {
 			p.Targets = append(p.Targets, run.Target{Kind: "Deployment", Namespace: d.Namespace, Name: d.Name, UID: string(d.UID), Before: fmt.Sprint(n), After: "0"})
 			p.Downtime = append(p.Downtime, k)
 			p.Changes = append(p.Changes, fmt.Sprintf("scale %s %d -> 0 (unavailable, bypasses eviction protection)", k, n))
+		} else {
+			p.Preserved = append(p.Preserved, run.Target{Kind: "Deployment", Namespace: d.Namespace, Name: d.Name, UID: string(d.UID), Before: fmt.Sprint(n)})
 		}
 	}
 	for _, d := range s.DaemonSets {
@@ -140,6 +150,8 @@ func inspectWorkloads(r *run.Report, s discover.State, now time.Time) {
 		if !paused {
 			p.Targets = append(p.Targets, run.Target{Kind: "CronJob", Namespace: c.Namespace, Name: c.Name, UID: string(c.UID), Before: "false", After: "true"})
 			p.Changes = append(p.Changes, "suspend "+k)
+		} else {
+			p.Preserved = append(p.Preserved, run.Target{Kind: "CronJob", Namespace: c.Namespace, Name: c.Name, UID: string(c.UID), Before: "true"})
 		}
 		if len(c.Status.Active) > 0 {
 			r.Block(k, "active Jobs", "wait for Jobs and re-plan")
@@ -220,7 +232,10 @@ func inspectWorkloads(r *run.Report, s discover.State, now time.Time) {
 			// in the reviewed eviction list before attempting a full drain.
 		case "ReplicaSet":
 			observedPods[parent]++
-			if ClaimLayout(pod.Spec) != layouts[parent] {
+			if !ImagesMatch(pod.Spec, templates[parent]) {
+				r.Block(k, "container images differ from Deployment template", "resolve the image mismatch before maintenance")
+			}
+			if ClaimLayout(pod.Spec) != ClaimLayout(templates[parent]) {
 				r.Block(k, "claim mounts differ from Deployment template", "check admission changes and restore approved storage")
 			}
 		default:
