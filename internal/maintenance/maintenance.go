@@ -34,6 +34,7 @@ type maintenance struct {
 	record *run.Record
 	plan   run.Plan
 	store  *journal.Store
+	access *discover.Session
 	writer *discover.Writer
 }
 
@@ -90,7 +91,7 @@ func Run(ctx context.Context, mode string, o Options) (*run.Record, error) {
 	} else if r.Phase != "Planned" {
 		return nil, errors.New("missing execution state")
 	}
-	m := maintenance{opts: o, record: r, plan: p, store: j}
+	m := maintenance{opts: o, record: r, plan: p, store: j, access: discover.NewSession(p.Inventory, o.Access)}
 	switch mode {
 	case "prepare":
 		if r.Phase != "Planned" && r.Phase != "Preparing" && r.Phase != "ReadyForShutdown" {
@@ -117,7 +118,7 @@ func Run(ctx context.Context, mode string, o Options) (*run.Record, error) {
 		return nil, errors.New("unsupported operation")
 	}
 	if mode == "prepare" || mode == "abort" {
-		m.writer, err = discover.OpenWriter(ctx, p, o.Access)
+		m.writer, err = m.access.OpenWriter(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +187,7 @@ func (m *maintenance) fresh() error {
 
 func (m *maintenance) replan(ctx context.Context) error {
 	p := m.plan
-	s := discover.Collect(ctx, p.Inventory, m.opts.Access)
+	s := m.access.Collect(ctx)
 	r := planner.Build(p.Inventory, s, m.opts.Evidence, time.Now(), p.RestartBy)
 	if len(r.Blockers) > 0 {
 		return fmt.Errorf("%s: %s", r.Blockers[0].Resource, r.Blockers[0].Reason)

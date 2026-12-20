@@ -18,8 +18,8 @@ import (
 // API endpoint, CA and kube-system UID, even when reusing the reader's config.
 type Writer struct{ c *client }
 
-func OpenWriter(ctx context.Context, p run.Plan, o Options) (*Writer, error) {
-	c, err := o.executionClient(ctx, p.Inventory, p.CAHash, p.ClusterUID)
+func (s *Session) OpenWriter(ctx context.Context, p run.Plan) (*Writer, error) {
+	c, err := s.executionClient(ctx, p.Inventory.Kubernetes.APIEndpoint, p.CAHash, p.ClusterUID)
 	if err != nil {
 		return nil, err
 	}

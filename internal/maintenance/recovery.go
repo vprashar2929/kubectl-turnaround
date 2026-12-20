@@ -134,7 +134,7 @@ func (m *maintenance) recover(ctx context.Context) error {
 			}
 		}
 	}
-	s := discover.Observe(ctx, m.plan.Inventory, o.Access, offline...)
+	s := m.access.Observe(ctx, offline...)
 	m.plan, err = m.checkBoots(s, offline)
 	if err != nil {
 		return err
@@ -168,7 +168,7 @@ func (m *maintenance) recover(ctx context.Context) error {
 		r.Phase, r.Checkpoint, r.Next = "Recovered", "operator decisions resolved", "Run verify with read-only access."
 		return m.save()
 	}
-	m.writer, err = discover.OpenWriter(ctx, m.plan, o.Access)
+	m.writer, err = m.access.OpenWriter(ctx, m.plan)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func (m *maintenance) verify(ctx context.Context) error {
 	if _, err := m.powerOrder(); err != nil {
 		return err
 	}
-	s := discover.Observe(ctx, m.plan.Inventory, m.opts.Access)
+	s := m.access.Observe(ctx)
 	_, hosts := m.checkBoots(s, nil)
 	err := hosts
 	if s.CAHash != m.plan.CAHash || string(s.Namespace.UID) != m.plan.ClusterUID {

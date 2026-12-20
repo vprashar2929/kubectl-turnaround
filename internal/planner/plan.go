@@ -25,6 +25,12 @@ func Build(i inventory.Inventory, s discover.State, e run.Evidence, now, restart
 	}
 	p.Inventory.Workloads = slices.Clone(i.Workloads)
 	p.Evidence.Backups = slices.Clone(e.Backups)
+	if p.ClusterUID == "" && len(s.Issues) > 0 {
+		// Resolve the target first. SSH and backup checks have not run.
+		r.Impact = inspection(p, s)
+		r.Finish()
+		return r
+	}
 	if restart.IsZero() {
 		r.Block("restart", "restart window unknown", "supply --restart-by with the latest expected restart in RFC3339")
 	} else if !restart.After(now) {
@@ -42,7 +48,9 @@ func Build(i inventory.Inventory, s discover.State, e run.Evidence, now, restart
 		if len(i.ControlPlanes) == 0 {
 			r.Block("inventory", "host mappings, workload scope and execution permissions unverified", "supply -f with trusted hosts and explicit workload actions")
 		}
-		r.Block("SSH", "host identities and etcd health unverified", "supply --identity for inspection of the inventory hosts")
+		if len(s.Issues) == 0 {
+			r.Block("SSH", "host identities and etcd health unverified", "verify SSH inspection access to the inventory hosts")
+		}
 		r.Impact = inspection(p, s)
 		r.Finish()
 		return r
@@ -85,24 +93,45 @@ func Build(i inventory.Inventory, s discover.State, e run.Evidence, now, restart
 	return r
 }
 
+func observedNode(n *core.Node) run.Node {
+	_, cp := n.Labels["node-role.kubernetes.io/control-plane"]
+	return run.Node{Name: n.Name, UID: string(n.UID), ControlPlane: cp, Cordoned: n.Spec.Unschedulable}
+}
+
 // Keep API observations separate from approved workload actions and SSH targets.
 func inspection(p *run.Plan, s discover.State) []string {
-	for _, n := range s.Nodes {
-		_, cp := n.Labels["node-role.kubernetes.io/control-plane"]
-		p.Nodes = append(p.Nodes, run.Node{Name: n.Name, UID: string(n.UID), ControlPlane: cp, Cordoned: n.Spec.Unschedulable})
+	for i := range s.Nodes {
+		p.Nodes = append(p.Nodes, observedNode(&s.Nodes[i]))
+	}
+	desired := func(replicas *int32) string {
+		if replicas == nil {
+			return "unknown"
+		}
+		return fmt.Sprint(*replicas)
 	}
 	var impact []string
 	for _, d := range s.Deployments {
-		impact = append(impact, fmt.Sprintf("%s/Deployment/%s ready=%d/%d", d.Namespace, d.Name, d.Status.ReadyReplicas, d.Status.Replicas))
+		impact = append(impact, fmt.Sprintf("%s/Deployment/%s ready=%d/%s", d.Namespace, d.Name, d.Status.ReadyReplicas, desired(d.Spec.Replicas)))
 	}
 	for _, d := range s.DaemonSets {
 		impact = append(impact, fmt.Sprintf("%s/DaemonSet/%s ready=%d/%d", d.Namespace, d.Name, d.Status.NumberReady, d.Status.DesiredNumberScheduled))
 	}
 	for _, d := range s.StatefulSets {
-		impact = append(impact, fmt.Sprintf("%s/StatefulSet/%s ready=%d/%d", d.Namespace, d.Name, d.Status.ReadyReplicas, d.Status.Replicas))
+		impact = append(impact, fmt.Sprintf("%s/StatefulSet/%s ready=%d/%s", d.Namespace, d.Name, d.Status.ReadyReplicas, desired(d.Spec.Replicas)))
 	}
 	for _, c := range s.CronJobs {
-		impact = append(impact, fmt.Sprintf("%s/CronJob/%s suspended=%t", c.Namespace, c.Name, c.Spec.Suspend != nil && *c.Spec.Suspend))
+		impact = append(impact, fmt.Sprintf("%s/CronJob/%s suspended=%t activeJobs=%d", c.Namespace, c.Name, c.Spec.Suspend != nil && *c.Spec.Suspend, len(c.Status.Active)))
+	}
+	for _, j := range s.Jobs {
+		if j.Status.Active > 0 {
+			impact = append(impact, fmt.Sprintf("%s/Job/%s activePods=%d", j.Namespace, j.Name, j.Status.Active))
+		}
+	}
+	for i := range s.Pods {
+		pod := &s.Pods[i]
+		if controller(pod).kind == "" && pod.Annotations[core.MirrorPodAnnotationKey] == "" {
+			impact = append(impact, fmt.Sprintf("%s/Pod/%s standalone phase=%s", pod.Namespace, pod.Name, pod.Status.Phase))
+		}
 	}
 	for _, v := range s.PVCs {
 		impact = append(impact, fmt.Sprintf("%s/PVC/%s %s volume=%s", v.Namespace, v.Name, v.Status.Phase, v.Spec.VolumeName))
@@ -140,6 +169,7 @@ func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace boo
 		_, cp := p.Inventory.ControlPlanes[name]
 		_, actual := n.Labels["node-role.kubernetes.io/control-plane"]
 		if expected[name] == "" || seen[name] || cp != actual || n.UID == "" || n.DeletionTimestamp != nil {
+			p.Nodes = append(p.Nodes, observedNode(&n))
 			r.Block(name, "unexpected node, identity or role", "correct the inventory and check for replacement")
 			continue
 		}
@@ -161,7 +191,10 @@ func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace boo
 		}
 		h, ok := s.Hosts[name]
 		if !ok {
-			r.Block(name, "no authenticated inspection", "verify pinned key and helper access")
+			p.Nodes = append(p.Nodes, observedNode(&n))
+			if !slices.ContainsFunc(s.Issues, func(b run.Issue) bool { return b.Resource == name }) {
+				r.Block(name, "no authenticated inspection", "verify pinned key and helper access")
+			}
 			continue
 		}
 		info := n.Status.NodeInfo

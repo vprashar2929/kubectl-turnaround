@@ -248,7 +248,7 @@ All commands accept --journal PATH and --json. Run a command with --help for fla
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	state := discover.Collect(ctx, inv, o)
+	state := discover.NewSession(inv, o).Collect(ctx)
 	now := time.Now().UTC()
 	record := run.Record{ID: fmt.Sprintf("%x", randomID()), Actor: actor, Observed: now, Report: planner.Build(inv, state, e, now, restart), Phase: "Planned", Checkpoint: "inspection", Next: "Review plan and downtime before prepare."}
 	code := 0

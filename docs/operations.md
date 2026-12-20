@@ -8,9 +8,11 @@ For the included Lima lab, use the [lab guide](../test/lab/README.md). The examp
 
 Run `kubectl turnaround plan` with a trusted kubeconfig. Turnaround reads the files in `KUBECONFIG` in order using client-go's merge rules, or `~/.kube/config` if unset. An explicit `--kubeconfig FILE` selects only that file. The default is its effective `current-context`. Use `--context NAME` to override it for one command. An invalid selection blocks the run. Turnaround leaves your kubeconfig unchanged.
 
-Check the displayed context, API endpoint and `kube-system` namespace UID. The first inspection reads the API and saves node roles, cordons, workload and volume summaries and any unknowns. It makes no SSH connections and exports no snapshot. With just Kubernetes access, expect **Blocked** and exit **2**. Reopen the result with `kubectl turnaround status --offline --run ID`. Run `plan` again with the missing inputs to obtain a review digest.
+Check the displayed context, API endpoint and `kube-system` namespace UID. The first inspection shows node roles, cordons, ready versus desired replicas, active Jobs, standalone Pods and volume claims. A suspended CronJob can still have active Jobs. Nodes whose SSH checks fail stay visible as `host unverified`.
 
-Use a trusted HTTPS endpoint, a configured CA and static credentials such as a token or client certificate. The pilot rejects exec plugins, auth providers, impersonation, explicit proxies and disabled TLS verification. Offline status and the first recovery prompt work without a kubeconfig.
+With just Kubernetes access, expect **Blocked** and exit **2**. This inspection makes no SSH connections and exports no snapshot. Reopen the result with `kubectl turnaround status --offline --run ID`. Run `plan` again with the missing inputs to obtain a review digest.
+
+Use a trusted HTTPS endpoint, a configured CA and static credentials such as a token or client certificate. Turnaround keeps the selected credentials for the duration of each command. If Kubernetes rejects them with HTTP 401, refresh them and retry the command. The pilot rejects exec plugins, auth providers, impersonation, explicit proxies and disabled TLS verification. Offline status and the first recovery prompt work without a kubeconfig.
 
 ## Plan inputs
 
