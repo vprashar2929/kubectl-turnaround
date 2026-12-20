@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/vprashar2929/kubectl-turnaround/internal/inventory"
+	"github.com/vprashar2929/kubectl-turnaround/internal/run"
 	auth "k8s.io/api/authorization/v1"
 )
 
@@ -36,7 +37,7 @@ func TestReadOnlyAPI(t *testing.T) {
 	defer server.Close()
 	c := &client{hc: server.Client(), endpoint: server.URL}
 	s := State{}
-	s.cluster(t.Context(), c)
+	s.cluster(t.Context(), c, false)
 	if s.Namespace.UID != "identity" || len(s.Issues) != 1 || !strings.Contains(s.Issues[0].Reason, "403") {
 		t.Fatal(s.Namespace.UID, s.Issues)
 	}
@@ -57,7 +58,7 @@ func TestMissingIdentity(t *testing.T) {
 	}
 }
 
-func TestExecutionReviewErrors(t *testing.T) {
+func TestExecutionIdentityAndReviews(t *testing.T) {
 	// Never use a live kubeconfig. Exercise the actual execution client with
 	// a private test CA and enforce the only two permitted request shapes.
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -107,11 +108,34 @@ current-context: test
 	inv := inventory.Inventory{Workloads: []inventory.Workload{{Namespace: "orders", Name: "web", Kind: "Deployment"}}}
 	inv.Kubernetes.Context = "test"
 	inv.Kubernetes.APIEndpoint = server.URL
-	s := State{CAHash: fmt.Sprintf("%x", sha256.Sum256(cert))}
+	s := State{APIEndpoint: server.URL, CAHash: fmt.Sprintf("%x", sha256.Sum256(cert))}
 	s.Namespace.UID = "cluster"
-	s.permissions(t.Context(), inv, path)
+	t.Setenv("KUBECONFIG", path)
+	s.permissions(t.Context(), inv, Options{})
 	if len(s.Issues) != 2 || !strings.Contains(s.Issues[0].Resource, "nodes") || !strings.Contains(s.Issues[1].Reason, "eviction") || strings.Contains(fmt.Sprint(s.Issues), "sensitive") {
 		t.Fatal(s.Issues)
+	}
+
+	p := run.Plan{Inventory: inv, CAHash: s.CAHash, ClusterUID: "cluster"}
+	if _, err := OpenWriter(t.Context(), p, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	other := path + "-other"
+	if err := os.WriteFile(other, []byte(strings.Replace(cfg, server.URL, server.URL+"/other", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []Options{{Kubeconfig: other}, {ExecutionConfig: other}, {Kubeconfig: other, ExecutionConfig: path}, {Context: "missing"}} {
+		if _, err := OpenWriter(t.Context(), p, o); err == nil {
+			t.Fatal("opened writer for a different or missing target", o)
+		}
+	}
+	p.CAHash = "different"
+	if _, err := OpenWriter(t.Context(), p, Options{}); err == nil {
+		t.Fatal("accepted a changed cluster CA")
+	}
+	p.CAHash, p.ClusterUID = s.CAHash, "replaced"
+	if _, err := OpenWriter(t.Context(), p, Options{}); err == nil {
+		t.Fatal("accepted a different cluster at the reviewed endpoint")
 	}
 }
 

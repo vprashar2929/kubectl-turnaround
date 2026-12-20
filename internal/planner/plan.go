@@ -16,19 +16,36 @@ import (
 )
 
 func Build(i inventory.Inventory, s discover.State, e run.Evidence, now, restart time.Time) run.Report {
-	r := run.Report{Blockers: slices.Clone(s.Issues)}
+	r := run.Report{Context: s.Context, Blockers: slices.Clone(s.Issues)}
 	p := &r.Plan
 	*p = run.Plan{Inventory: i, ClusterUID: string(s.Namespace.UID), CAHash: s.CAHash, Evidence: e, RestartBy: restart.UTC()}
+	// Bind the reviewed endpoint even when the inventory has no constraint.
+	if s.APIEndpoint != "" {
+		p.Inventory.Kubernetes.APIEndpoint = s.APIEndpoint
+	}
 	p.Inventory.Workloads = slices.Clone(i.Workloads)
 	p.Evidence.Backups = slices.Clone(e.Backups)
-	if !restart.After(now) {
+	if restart.IsZero() {
+		r.Block("restart", "restart window unknown", "supply --restart-by with the latest expected restart in RFC3339")
+	} else if !restart.After(now) {
 		r.Block("restart", "planned restart is past", "set a future --restart-by")
 	}
-	if p.ClusterUID == "" || p.CAHash == "" || e.ClusterUID != p.ClusterUID {
-		r.Block("cluster", "cannot bind evidence to kube-system UID", "verify context and supply matching evidence")
+	if e.ClusterUID == "" {
+		r.Block("evidence", "operator checks and volume backups unverified", "supply --evidence for this cluster")
+	} else if p.ClusterUID == "" || p.CAHash == "" || e.ClusterUID != p.ClusterUID {
+		r.Block("cluster", "cannot bind evidence to kube-system UID", "verify context and supply matching --evidence")
 	}
-	if !e.ConsoleChecked || !e.FixedMembership || !e.NoExternalReconcilers {
+	if e.ClusterUID != "" && (!e.ConsoleChecked || !e.FixedMembership || !e.NoExternalReconcilers) {
 		r.Block("operators", "console, fixed membership or external reconciliation unknown", "confirm independent access, disable replacement and isolate external reconcilers")
+	}
+	if len(i.ControlPlanes) == 0 || len(s.Hosts) == 0 {
+		if len(i.ControlPlanes) == 0 {
+			r.Block("inventory", "host mappings, workload scope and execution permissions unverified", "supply -f with trusted hosts and explicit workload actions")
+		}
+		r.Block("SSH", "host identities and etcd health unverified", "supply --identity for inspection of the inventory hosts")
+		r.Impact = inspection(p, s)
+		r.Finish()
+		return r
 	}
 	if i.HealthCheck != "" {
 		switch {
@@ -66,6 +83,31 @@ func Build(i inventory.Inventory, s discover.State, e run.Evidence, now, restart
 	p.Manual = []string{"Review plan and approve downtime per listed Deployment", "Isolate inbound traffic, writers and reconcilers", "Confirm every power state in the console and power on manually", "Verify application data before reopening traffic and schedules"}
 	r.Finish()
 	return r
+}
+
+// Keep API observations separate from approved workload actions and SSH targets.
+func inspection(p *run.Plan, s discover.State) []string {
+	for _, n := range s.Nodes {
+		_, cp := n.Labels["node-role.kubernetes.io/control-plane"]
+		p.Nodes = append(p.Nodes, run.Node{Name: n.Name, UID: string(n.UID), ControlPlane: cp, Cordoned: n.Spec.Unschedulable})
+	}
+	var impact []string
+	for _, d := range s.Deployments {
+		impact = append(impact, fmt.Sprintf("%s/Deployment/%s ready=%d/%d", d.Namespace, d.Name, d.Status.ReadyReplicas, d.Status.Replicas))
+	}
+	for _, d := range s.DaemonSets {
+		impact = append(impact, fmt.Sprintf("%s/DaemonSet/%s ready=%d/%d", d.Namespace, d.Name, d.Status.NumberReady, d.Status.DesiredNumberScheduled))
+	}
+	for _, d := range s.StatefulSets {
+		impact = append(impact, fmt.Sprintf("%s/StatefulSet/%s ready=%d/%d", d.Namespace, d.Name, d.Status.ReadyReplicas, d.Status.Replicas))
+	}
+	for _, c := range s.CronJobs {
+		impact = append(impact, fmt.Sprintf("%s/CronJob/%s suspended=%t", c.Namespace, c.Name, c.Spec.Suspend != nil && *c.Spec.Suspend))
+	}
+	for _, v := range s.PVCs {
+		impact = append(impact, fmt.Sprintf("%s/PVC/%s %s volume=%s", v.Namespace, v.Name, v.Status.Phase, v.Spec.VolumeName))
+	}
+	return impact
 }
 
 func inspectNodes(r *run.Report, s discover.State, now time.Time, checkSpace bool, offline ...string) {

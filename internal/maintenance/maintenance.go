@@ -67,7 +67,7 @@ func Run(ctx context.Context, mode string, o Options) (*run.Record, error) {
 	}
 	defer unlock()
 	p := r.Report.Plan
-	if p.Fixed == "" || p.Inventory.Validate() != nil || r.Report.Digest == "" || len(r.Report.Blockers) != 0 {
+	if p.Fixed == "" || p.Inventory.Kubernetes.APIEndpoint == "" || p.Inventory.Validate() != nil || r.Report.Digest == "" || len(r.Report.Blockers) != 0 {
 		return nil, errors.New("a new unblocked plan is required")
 	}
 	check := r.Report
@@ -117,7 +117,7 @@ func Run(ctx context.Context, mode string, o Options) (*run.Record, error) {
 		return nil, errors.New("unsupported operation")
 	}
 	if mode == "prepare" || mode == "abort" {
-		m.writer, err = discover.OpenWriter(ctx, p, o.Access.ExecutionConfig)
+		m.writer, err = discover.OpenWriter(ctx, p, o.Access)
 		if err != nil {
 			return nil, err
 		}

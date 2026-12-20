@@ -67,19 +67,20 @@ func Read(path string) (Inventory, error) {
 	return i, i.Validate()
 }
 
+func ValidEndpoint(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+
 func (i Inventory) Validate() error {
-	if i.Version != 1 || len(validation.IsDNS1123Subdomain(i.Cluster)) != 0 || i.Kubernetes.Context == "" || i.Datastore.Type != "stacked-etcd" || i.Machine.Type != "ssh-systemd" {
-		return errors.New("expected v1, a DNS cluster name, explicit context, stacked-etcd and ssh-systemd")
+	if i.Version != 1 || len(validation.IsDNS1123Subdomain(i.Cluster)) != 0 || i.Datastore.Type != "stacked-etcd" || i.Machine.Type != "ssh-systemd" {
+		return errors.New("expected v1, a DNS cluster name, stacked-etcd and ssh-systemd")
 	}
 	if i.Machine.User == "" || i.Machine.User == "root" || !filepath.IsAbs(i.Machine.KnownHostsFile) || !filepath.IsAbs(i.SnapshotStore) || i.MaxDataBackupAge <= 0 {
 		return errors.New("need non-root SSH user, absolute known hosts and snapshot paths and positive maxDataBackupAge")
 	}
 	for _, raw := range []string{i.Kubernetes.APIEndpoint, i.HealthCheck} {
-		if raw == "" && i.Kubernetes.APIEndpoint != "" {
-			continue
-		}
-		u, e := url.Parse(raw)
-		if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if raw != "" && !ValidEndpoint(raw) {
 			return errors.New("endpoints must use HTTPS without credentials, query or fragment")
 		}
 	}

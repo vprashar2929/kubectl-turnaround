@@ -9,21 +9,19 @@ import (
 	"net/http"
 
 	"github.com/vprashar2929/kubectl-turnaround/internal/run"
-	core "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// The reader cannot call these methods. The execution credential is checked
-// against the same trusted API endpoint, CA and kube-system UID.
+// Only the writer exposes mutations. Its credential must match the reviewed
+// API endpoint, CA and kube-system UID, even when reusing the reader's config.
 type Writer struct{ c *client }
 
-func OpenWriter(ctx context.Context, p run.Plan, config string) (*Writer, error) {
-	c, err := api(p.Inventory, config)
-	var ns core.Namespace
-	if err != nil || c.ca != p.CAHash || c.request(ctx, "/api/v1/namespaces/kube-system", nil, &ns) != nil || string(ns.UID) != p.ClusterUID {
-		return nil, errors.New("execution cluster identity mismatch")
+func OpenWriter(ctx context.Context, p run.Plan, o Options) (*Writer, error) {
+	c, err := o.executionClient(ctx, p.Inventory, p.CAHash, p.ClusterUID)
+	if err != nil {
+		return nil, err
 	}
 	return &Writer{c}, nil
 }
@@ -36,7 +34,7 @@ func (w *Writer) send(ctx context.Context, method, path, content string, body an
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, w.c.endpoint+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, method, w.c.url(path), bytes.NewReader(data))
 	if err != nil {
 		return errors.New("invalid API path")
 	}

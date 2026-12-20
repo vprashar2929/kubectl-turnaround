@@ -108,6 +108,21 @@ func evaluate(i inventory.Inventory, s discover.State, e run.Evidence) run.Repor
 	return Build(i, s, e, now, now.Add(time.Hour))
 }
 
+func TestInspectionWithoutHosts(t *testing.T) {
+	i, s, e := fixture()
+	s.Hosts = nil
+	s.Context, s.APIEndpoint = "lab", "https://lab.example"
+	for _, inv := range []inventory.Inventory{{}, i} {
+		r := Build(inv, s, e, now, now.Add(time.Hour))
+		if r.Digest != "" || len(r.Blockers) == 0 || len(r.Plan.Targets) != 0 {
+			t.Fatal("unverified hosts allowed a maintenance plan")
+		}
+		if len(r.Plan.Nodes) != 5 || r.Plan.Nodes[0].Address != "" || len(r.Impact) == 0 || r.Plan.Inventory.Kubernetes.APIEndpoint != s.APIEndpoint {
+			t.Fatal("expected API observations without inferred SSH addresses")
+		}
+	}
+}
+
 func TestDeterministicReview(t *testing.T) {
 	i, s, e := fixture()
 	first := evaluate(i, s, e)

@@ -2,7 +2,20 @@
 
 This lab runs Turnaround against a disposable cluster. **The lab scripts create and modify infrastructure.** Run them from the project root only against the dedicated `m1km-*` Lima guests. All Kubernetes setup uses the private `.lab/admin` file. No command needs to change the user's current Kubernetes context.
 
+## First inspection
+
+With the lab already running, use its kubeconfig directly. No input refresh is needed.
+
+```sh
+make build
+KUBECONFIG="$PWD/.lab/admin" bin/kubectl-turnaround plan --journal .lab/runs.db
+```
+
+Expect three control planes, two workers, workload and volume summaries, and **Blocked** with exit **2**. This read-only inspection saves a local record without an approval digest. Use `bin/kubectl-turnaround status --offline --journal .lab/runs.db --run ID` with the printed ID.
+
 ## Repeat an inspection
+
+For a complete plan with the lab's pinned hosts, separate identities, backup evidence and restart deadline, run the following.
 
 ```sh
 make build

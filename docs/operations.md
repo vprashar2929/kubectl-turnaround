@@ -1,8 +1,16 @@
 # Operating a maintenance window
 
-Use a dedicated management host that stays available when the cluster API and DNS are down. Keep the journal on encrypted persistent storage. Every operator working on the same cluster must use the same journal. Its default path is `~/.kube-maintenance/runs.db`. Set `--journal` on every command if you choose a different path.
+Run Turnaround from a laptop or a management VM that stays available when the cluster API and DNS are down. The cluster can run locally or remotely. Keep the journal on encrypted persistent storage. Every operator working on the same cluster must use the same journal. Its default path is `~/.kube-maintenance/runs.db`. Set `--journal` on every command if you choose a different path.
 
 For the included Lima lab, use the [lab guide](../test/lab/README.md). The examples below explain how to supply your own inputs for a matching lab.
+
+## First inspection
+
+Run `kubectl turnaround plan` with a trusted kubeconfig. Turnaround reads the files in `KUBECONFIG` in order using client-go's merge rules, or `~/.kube/config` if unset. An explicit `--kubeconfig FILE` selects only that file. The default is its effective `current-context`. Use `--context NAME` to override it for one command. An invalid selection blocks the run. Turnaround leaves your kubeconfig unchanged.
+
+Check the displayed context, API endpoint and `kube-system` namespace UID. The first inspection reads the API and saves node roles, cordons, workload and volume summaries and any unknowns. It makes no SSH connections and exports no snapshot. With just Kubernetes access, expect **Blocked** and exit **2**. Reopen the result with `kubectl turnaround status --offline --run ID`. Run `plan` again with the missing inputs to obtain a review digest.
+
+Use a trusted HTTPS endpoint, a configured CA and static credentials such as a token or client certificate. The pilot rejects exec plugins, auth providers, impersonation, explicit proxies and disabled TLS verification. Offline status and the first recovery prompt work without a kubeconfig.
 
 ## Plan inputs
 
@@ -10,12 +18,12 @@ For a disposable kubeadm cluster matching the [tested layout](../README.md#suppo
 
 ```sh
 kubectl turnaround plan -f inventory.yaml --evidence evidence.json \
-  --kubeconfig reader.conf --execution-kubeconfig reviewer.conf \
   --identity /absolute/path/to/inspection-key --restart-by "$RESTART_BY" \
   --journal /absolute/path/to/runs.db
 ```
 
-- **Cluster access.** Both trusted kubeconfigs must contain the inventory context, endpoint and CA. Use static credentials. The reader lists resources across namespaces. During planning the execution identity is used for a cluster identity check and [SelfSubjectAccessReview](https://kubernetes.io/docs/reference/access-authn-authz/authorization/) requests to assess future permissions. These reviews do not persist resources. Inspect the [lab roles](../test/lab/access.yaml) before using them. During rehearsal this identity can patch approved fields and submit Pod evictions. Protect its short-lived credential.
+- **Target.** The inventory's `kubernetes.context` and `kubernetes.apiEndpoint` are optional constraints. A conflict blocks the run. The plan binds the endpoint, CA fingerprint and `kube-system` UID. Live operations recheck these values before writes. Repeat any file or context override on each live command.
+- **Permissions.** The selected identity reads resources across namespaces and defaults to handling access reviews and approved changes. To separate duties, add `--kubeconfig reader.conf --execution-kubeconfig reviewer.conf` to planning and the commands that change Kubernetes. The second file's current context must match the inventory constraints and reach the same cluster. Planning uses [SelfSubjectAccessReview](https://kubernetes.io/docs/reference/access-authn-authz/authorization/) requests to check permissions to patch approved fields and submit Pod evictions. Denied or inconclusive reviews block approval. See the [lab roles](../test/lab/access.yaml).
 - **Host access.** Pin Ed25519 SSH host keys against the direct management IPs. Install `turnaround-helper` with a dedicated SSH key restricted to `inspect-v1`. The [lab installer](../test/lab/helper.sh) shows its restricted sudo rule. Confirm console access independently. Place compatible `etcdctl` on the control planes and `etcdutl` in the management host's PATH. Use a separate forced `snapshot-v1` key on control planes. Anyone able to export the etcd database can read cluster secrets. Use the current helper on all five hosts. It verifies the NFS source and the kubeadm lab’s default kubelet CSI path for the exact Pod UID and PV. Upgrade between rehearsals and create a fresh plan. An older helper that cannot attest to the static Pod manifest set will block planning.
 - **Evidence.** Supply an attestation for the reviewed cluster and one successful backup reference per bound claim. Replace the example values below with the actual UIDs, reference and completion time. The example assumes a claim named `data` in namespace `demo`. An opaque reference identifies a backup managed outside the CLI. Never include credentials, signed URLs or the backup data. The CLI checks identity, timestamp and age. It cannot prove that a backup will restore or independently establish every external dependency.
 

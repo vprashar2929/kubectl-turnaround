@@ -4,6 +4,7 @@ package discover
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -40,6 +41,8 @@ import (
 )
 
 type State struct {
+	Context       string
+	APIEndpoint   string
 	Namespace     core.Namespace
 	Nodes         []core.Node
 	Leases        []coord.Lease
@@ -66,33 +69,49 @@ type State struct {
 	Issues        []run.Issue
 }
 
-type Options struct{ Kubeconfig, ExecutionConfig, Key string }
+type Options struct{ Kubeconfig, Context, ExecutionConfig, Key string }
 
 type client struct {
-	hc           *http.Client
-	endpoint, ca string
+	hc                        *http.Client
+	contextName, endpoint, ca string
 }
 
-func api(inv inventory.Inventory, path string) (*client, error) {
-	raw, err := clientcmd.LoadFromFile(path)
+func api(inv inventory.Inventory, path, name string) (*client, error) {
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	rules.MigrationRules = nil // Inspection must never rewrite the operator's files.
+	rules.ExplicitPath = path
+	raw, err := rules.Load()
 	if err != nil {
 		return nil, errors.New("cannot read kubeconfig")
 	}
-	ctx := raw.Contexts[inv.Kubernetes.Context]
-	if ctx == nil {
-		return nil, errors.New("context missing")
+	name = cmp.Or(name, raw.CurrentContext)
+	ctx := raw.Contexts[name]
+	if name == "" || ctx == nil {
+		return nil, errors.New("no matching context, check --context or current-context")
+	}
+	if inv.Kubernetes.Context != "" && inv.Kubernetes.Context != name {
+		return nil, errors.New("selected context differs from inventory")
 	}
 	cluster := raw.Clusters[ctx.Cluster]
 	user := raw.AuthInfos[ctx.AuthInfo]
-	if cluster == nil || user == nil || cluster.Server != inv.Kubernetes.APIEndpoint || cluster.InsecureSkipTLSVerify || cluster.ProxyURL != "" || user.Exec != nil || user.AuthProvider != nil || user.Impersonate != "" {
-		return nil, errors.New("context, trusted endpoint or static credentials mismatch")
+	if cluster == nil || !inventory.ValidEndpoint(cluster.Server) || cluster.InsecureSkipTLSVerify || cluster.ProxyURL != "" {
+		return nil, errors.New("a trusted HTTPS endpoint without a proxy is required")
 	}
-	cfg, e := clientcmd.NewNonInteractiveClientConfig(*raw, inv.Kubernetes.Context, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
+	if inv.Kubernetes.APIEndpoint != "" && inv.Kubernetes.APIEndpoint != cluster.Server {
+		return nil, errors.New("API endpoint differs from inventory or saved plan")
+	}
+	if user == nil || user.Exec != nil || user.AuthProvider != nil || user.Impersonate != "" {
+		return nil, errors.New("use static credentials (exec plugins, auth providers and impersonation are unsupported)")
+	}
+	cfg, e := clientcmd.NewNonInteractiveClientConfig(*raw, name, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
 	if e != nil {
 		return nil, errors.New("invalid kubeconfig")
 	}
 	if e = rest.LoadTLSFiles(cfg); e != nil || len(cfg.CAData) == 0 {
 		return nil, errors.New("a valid CA is required")
+	}
+	if cfg.BearerToken == "" && cfg.BearerTokenFile == "" && cfg.Username == "" && len(cfg.CertData) == 0 {
+		return nil, errors.New("the selected user has no static Kubernetes credentials")
 	}
 	cfg.Timeout = 12 * time.Second
 	cfg.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
@@ -101,8 +120,33 @@ func api(inv inventory.Inventory, path string) (*client, error) {
 		return nil, errors.New("cannot initialize trusted client")
 	}
 	hc.CheckRedirect = noRedirect
-	return &client{hc, strings.TrimSuffix(cfg.Host, "/"), fmt.Sprintf("%x", sha256.Sum256(cfg.CAData))}, nil
+	return &client{hc, name, cfg.Host, fmt.Sprintf("%x", sha256.Sum256(cfg.CAData))}, nil
 }
+
+func (o Options) executionClient(ctx context.Context, inv inventory.Inventory, ca, uid string) (*client, error) {
+	checked := func(path, name string) (*client, error) {
+		c, err := api(inv, path, name)
+		if err != nil {
+			return nil, err
+		}
+		if c.ca != ca {
+			return nil, errors.New("cluster CA mismatch")
+		}
+		var ns core.Namespace
+		if c.request(ctx, "/api/v1/namespaces/kube-system", nil, &ns) != nil || uid == "" || string(ns.UID) != uid {
+			return nil, errors.New("cannot verify kube-system UID against the inspected cluster")
+		}
+		return c, nil
+	}
+	c, err := checked(o.Kubeconfig, o.Context)
+	if err != nil || o.ExecutionConfig == "" {
+		return c, err
+	}
+	// The separate file selects its own current context under the same constraints.
+	return checked(o.ExecutionConfig, "")
+}
+
+func (c *client) url(path string) string { return strings.TrimSuffix(c.endpoint, "/") + path }
 
 func noRedirect(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -117,7 +161,7 @@ func (c *client) request(ctx context.Context, path string, in *auth.SelfSubjectA
 		b, _ := json.Marshal(in)
 		body = bytes.NewReader(b)
 	}
-	req, e := http.NewRequestWithContext(ctx, method, c.endpoint+path, body)
+	req, e := http.NewRequestWithContext(ctx, method, c.url(path), body)
 	if e != nil {
 		return errors.New("invalid endpoint")
 	}
@@ -159,27 +203,33 @@ func list[T any](ctx context.Context, c *client, s *State, path string, items *[
 	*items = result.Items
 }
 
-func (s *State) cluster(ctx context.Context, c *client) {
-	s.CAHash = c.ca
+func (s *State) cluster(ctx context.Context, c *client, preview bool) {
+	s.Context, s.APIEndpoint, s.CAHash = c.contextName, c.endpoint, c.ca
 	if err := c.request(ctx, "/readyz", nil, nil); err != nil {
 		s.unknown("API readiness", err.Error())
-		return
 	}
 	if err := c.request(ctx, "/api/v1/namespaces/kube-system", nil, &s.Namespace); err != nil {
 		s.unknown("cluster identity", err.Error())
+	} else if s.Namespace.UID == "" {
+		s.unknown("cluster identity", "missing kube-system UID")
+	}
+	if !preview && len(s.Issues) > 0 {
 		return
 	}
 	list(ctx, c, s, "/api/v1/nodes", &s.Nodes)
+	list(ctx, c, s, "/apis/apps/v1/deployments", &s.Deployments)
+	list(ctx, c, s, "/apis/apps/v1/daemonsets", &s.DaemonSets)
+	list(ctx, c, s, "/apis/apps/v1/statefulsets", &s.StatefulSets)
+	list(ctx, c, s, "/apis/batch/v1/cronjobs", &s.CronJobs)
+	list(ctx, c, s, "/api/v1/persistentvolumeclaims", &s.PVCs)
+	if preview {
+		return
+	}
 	list(ctx, c, s, "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases", &s.Leases)
 	list(ctx, c, s, "/api/v1/pods", &s.Pods)
 	list(ctx, c, s, "/api/v1/persistentvolumes", &s.PVs)
-	list(ctx, c, s, "/api/v1/persistentvolumeclaims", &s.PVCs)
 	list(ctx, c, s, "/api/v1/replicationcontrollers", &s.Controllers)
-	list(ctx, c, s, "/apis/apps/v1/deployments", &s.Deployments)
-	list(ctx, c, s, "/apis/apps/v1/daemonsets", &s.DaemonSets)
 	list(ctx, c, s, "/apis/apps/v1/replicasets", &s.ReplicaSets)
-	list(ctx, c, s, "/apis/apps/v1/statefulsets", &s.StatefulSets)
-	list(ctx, c, s, "/apis/batch/v1/cronjobs", &s.CronJobs)
 	list(ctx, c, s, "/apis/batch/v1/jobs", &s.Jobs)
 	list(ctx, c, s, "/apis/autoscaling/v2/horizontalpodautoscalers", &s.HPAs)
 	list(ctx, c, s, "/apis/policy/v1/poddisruptionbudgets", &s.Budgets)
@@ -188,22 +238,20 @@ func (s *State) cluster(ctx context.Context, c *client) {
 	list(ctx, c, s, "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", &s.CRDs)
 }
 
-func (s *State) permissions(ctx context.Context, inv inventory.Inventory, path string) {
-	c, e := api(inv, path)
-	if e != nil || c.ca != s.CAHash {
-		s.unknown("execution access", "supply execution kubeconfig with matching endpoint and CA")
-		return
-	}
-	var identity core.Namespace
-	if c.request(ctx, "/api/v1/namespaces/kube-system", nil, &identity) != nil || identity.UID == "" || identity.UID != s.Namespace.UID {
-		s.unknown("execution identity", "cluster UID mismatch")
+func (s *State) permissions(ctx context.Context, inv inventory.Inventory, o Options) {
+	inv.Kubernetes.APIEndpoint = s.APIEndpoint
+	c, e := o.executionClient(ctx, inv, s.CAHash, string(s.Namespace.UID))
+	if e != nil {
+		s.unknown("execution access", e.Error())
 		return
 	}
 	review := func(a auth.ResourceAttributes) {
 		q := auth.SelfSubjectAccessReview{TypeMeta: meta.TypeMeta{APIVersion: "authorization.k8s.io/v1", Kind: "SelfSubjectAccessReview"}, Spec: auth.SelfSubjectAccessReviewSpec{ResourceAttributes: &a}}
 		var out auth.SelfSubjectAccessReview
 		if c.request(ctx, "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", &q, &out) != nil || !out.Status.Allowed || out.Status.Denied || out.Status.EvaluationError != "" {
-			s.unknown(a.Namespace+"/"+a.Resource+"/"+a.Name, "cannot confirm "+a.Verb+" "+a.Subresource+" permission")
+			resource := strings.Trim(a.Namespace+"/"+a.Resource+"/"+a.Name, "/")
+			action := strings.TrimSpace(a.Verb + " " + a.Subresource)
+			s.Issues = append(s.Issues, run.Issue{Resource: resource, Reason: "cannot confirm " + action + " permission", Remedy: "check RBAC or supply an authorized --execution-kubeconfig for this cluster"})
 		}
 	}
 	review(auth.ResourceAttributes{Verb: "patch", Resource: "nodes"})
@@ -220,20 +268,29 @@ func (s *State) permissions(ctx context.Context, inv inventory.Inventory, path s
 
 func Observe(ctx context.Context, i inventory.Inventory, o Options, offline ...string) State {
 	s := State{Hosts: map[string]host.Observation{}, Keys: map[string]string{}}
-	c, e := api(i, o.Kubeconfig)
+	c, e := api(i, o.Kubeconfig, o.Context)
 	if e != nil {
 		s.unknown("kubeconfig", e.Error())
-	} else {
-		s.cluster(ctx, c)
+		return s
 	}
-	s.inspect(ctx, i, o.Key, offline...)
+	preview := len(i.ControlPlanes) == 0 || o.Key == ""
+	s.cluster(ctx, c, preview)
+	if !preview && s.Namespace.UID != "" {
+		s.inspect(ctx, i, o.Key, offline...)
+	}
 	return s
 }
 
 func Collect(ctx context.Context, i inventory.Inventory, o Options) State {
 	s := Observe(ctx, i, o)
-	if s.CAHash != "" {
-		s.permissions(ctx, i, o.ExecutionConfig)
+	if s.Namespace.UID == "" {
+		return s
+	}
+	if len(i.ControlPlanes) != 0 || o.ExecutionConfig != "" {
+		s.permissions(ctx, i, o)
+	}
+	if len(s.Hosts) == 0 {
+		return s
 	}
 	if i.HealthCheck != "" {
 		s.HealthStatus = Health(ctx, i.HealthCheck)
