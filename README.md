@@ -1,8 +1,10 @@
 # Turnaround
 
-Turnaround is a `kubectl` plugin for planned whole-cluster shutdown and verified recovery. It checks what will go offline, saves the plan outside the cluster and records each change so another operator can inspect the run even when the API is unreachable.
+Turnaround is a `kubectl` plugin that orchestrates safe, planned, whole-cluster shutdowns and verified recovery for Kubernetes clusters. It checks what will go offline, saves the plan outside the cluster and records each change so another operator can inspect the run even when the API is unreachable.
 
-> **Experimental · Disposable kubeadm labs only.** Preparing a run takes applications and cluster DNS offline. The separate `shutdown` command powers off real machines. Keep the management host, load balancer, storage and VM console available throughout the outage.
+> **Experimental.** Currently validated on kubeadm-based lab clusters only. Production use is not yet recommended.
+>
+> Preparing a run takes applications and cluster DNS offline. The separate `shutdown` command powers off real machines. Keep the management host, load balancer, storage and VM console available throughout the outage.
 
 ## Build from source
 
