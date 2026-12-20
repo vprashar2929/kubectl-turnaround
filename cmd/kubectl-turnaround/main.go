@@ -38,7 +38,11 @@ func main() {
 
 func execute(ctx context.Context, args []string, out, stderr io.Writer) (int, error) {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "help" || args[0] == "-h" {
-		_, err := fmt.Fprintln(out, `Turnaround orchestrates planned maintenance on a disposable kubeadm cluster.
+		_, err := fmt.Fprintln(out, `Turnaround orchestrates safe, planned, whole-cluster shutdowns
+and verified recovery for Kubernetes clusters.
+
+Experimental. Currently validated on kubeadm-based lab clusters only.
+Production use is not yet recommended.
 
 Usage
   kubectl turnaround plan     -f FILE --evidence FILE --restart-by RFC3339
