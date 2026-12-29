@@ -25,7 +25,7 @@ func TestReadOnlySendsGets(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"kube-system","uid":"cluster-1"}}`)
 		case "/api/v1/pods":
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"pods is forbidden for token=secret","code":403}`)
+			_, _ = fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden for token=secret","message":"pods is forbidden for token=secret","code":403}`)
 		case "/api/v1/nodes":
 			interrupt()
 			_, _ = fmt.Fprint(w, `{"kind":"NodeList","apiVersion":"v1","items":[{"metadata":{"name":"n1"}}]}`)
@@ -54,7 +54,7 @@ users: [{name: me, user: {token: secret}}]
 	if s.Context != "lab" || s.UID != "cluster-1" || len(s.Nodes) != 1 {
 		t.Errorf("read context=%q uid=%q nodes=%d", s.Context, s.UID, len(s.Nodes))
 	}
-	if len(s.Unread) != 1 || s.Unread["Pod"] != "Forbidden" {
+	if len(s.Unread) != 1 || s.Unread["Pod"] != "forbidden" {
 		t.Errorf("unread = %v, want only Pod", s.Unread)
 	}
 	if s.Now.Format("15:04") != "10:00" || s.CertExpiry.IsZero() {

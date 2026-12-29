@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,17 +54,23 @@ func namespace(name string, labels ...string) core.Namespace {
 	return n
 }
 
+func deployment(namespace, name string, replicas int32) apps.Deployment {
+	d := apps.Deployment{ObjectMeta: named(namespace, name)}
+	d.UID, d.Spec.Replicas, d.Status.ReadyReplicas = types.UID(name), &replicas, replicas
+	d.Spec.Template.Labels = map[string]string{"app": name}
+	return d
+}
+
 // healthy is a one-node cluster with a policy webhook that covers every Pod.
 func healthy() *cluster.State {
 	node := core.Node{ObjectMeta: named("", "n1")}
 	node.Status.NodeInfo.BootID = "boot-1"
 	node.Status.Conditions = []core.NodeCondition{{Type: core.NodeReady, Status: core.ConditionTrue}}
-	web := apps.Deployment{ObjectMeta: named("shop", "web"), Spec: apps.DeploymentSpec{Replicas: ptr[int32](2)}, Status: apps.DeploymentStatus{ReadyReplicas: 2}}
-	web.UID = "web"
 	webSet := apps.ReplicaSet{ObjectMeta: named("shop", "web-1")}
 	webSet.UID, webSet.OwnerReferences = "web-1", []meta.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "web", Controller: ptr(true)}}
 	network := pod("net", "net-1", "net", true, &meta.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "net", UID: "net"})
-	network.Spec.PriorityClassName = "system-node-critical"
+	networkSet := apps.DaemonSet{ObjectMeta: named("net", "net"), Status: apps.DaemonSetStatus{DesiredNumberScheduled: 1, NumberReady: 1}}
+	networkSet.UID, networkSet.Spec.Template.Spec.PriorityClassName = "net", "system-node-critical"
 	claim := core.PersistentVolumeClaim{ObjectMeta: named("shop", "data")}
 	claim.Spec.VolumeName, claim.Status.Phase = "pv-1", core.ClaimBound
 	return &cluster.State{
@@ -74,7 +81,8 @@ func healthy() *cluster.State {
 		Pods: []core.Pod{pod("policy", "gate-1", "gate", true, replicaSet("gate")), pod("kube-system", "dns-1", "dns", true, replicaSet("dns")), network,
 			pod("shop", "web-1a", "web", true, replicaSet("web-1")), pod("shop", "web-1b", "web", true, replicaSet("web-1"))},
 		Services:    []core.Service{{ObjectMeta: named("policy", "gate"), Spec: core.ServiceSpec{Selector: map[string]string{"app": "gate"}}}},
-		Deployments: []apps.Deployment{web},
+		Deployments: []apps.Deployment{deployment("policy", "gate", 1), deployment("kube-system", "dns", 1), deployment("shop", "web", 2)},
+		DaemonSets:  []apps.DaemonSet{networkSet},
 		ReplicaSets: []apps.ReplicaSet{webSet},
 		CronJobs:    []batch.CronJob{{ObjectMeta: named("shop", "nightly")}},
 		Claims:      []core.PersistentVolumeClaim{claim},
@@ -150,19 +158,30 @@ func TestWebhookFindings(t *testing.T) {
 }
 
 func TestWebhookBackends(t *testing.T) {
+	external := func(s *cluster.State) { s.Services[0].Spec.Selector = nil }
 	for name, test := range map[string]struct {
-		change func(*cluster.State)
-		want   string
+		change  func(*cluster.State)
+		serious bool
+		want    string
 	}{
-		"outside the cluster":  {func(s *cluster.State) { s.Services[0].Spec.Selector = nil }, "cannot inspect"},
-		"static Pod":           {func(s *cluster.State) { s.Pods[0].Annotations = map[string]string{core.MirrorPodAnnotationKey: "x"} }, "blocks new system Pods"},
-		"no Pod left to check": {func(s *cluster.State) { s.Pods = s.Pods[1:] }, "possibly its own"},
+		"outside the cluster": {external, false, "blocks new Pods. Turnaround cannot inspect it"},
+		"outside the cluster, covers nodes": {func(s *cluster.State) {
+			external(s)
+			s.Validating[0].Webhooks[0].Rules[0] = rule("", "nodes/status", admission.Update)
+		}, false, "blocks node updates"},
+		"static Pod":    {func(s *cluster.State) { s.Deployments = s.Deployments[1:] }, true, "it blocks new system Pods in kube-system, net."},
+		"all Pods gone": {func(s *cluster.State) { s.Pods = nil }, true, "its own replacement Pods and new system Pods in kube-system, net."},
 	} {
 		s := healthy()
 		test.change(s)
-		if found := Findings(s); !strings.Contains(found[0].Why, test.want) {
-			t.Errorf("%s: %q missing from %s", name, test.want, found[0].Why)
+		if f := Findings(s)[0]; f.Serious != test.serious || !strings.Contains(f.Why, test.want) {
+			t.Errorf("%s: got %+v, want %q", name, f, test.want)
 		}
+	}
+	stuck := healthy()
+	stuck.Pods = nil
+	if note := hookItems(stuck)[0].Note; !strings.Contains(note, "kube-system, net") || !strings.Contains(note, "failed calling webhook") {
+		t.Errorf("recovery advice: %q", note)
 	}
 }
 
@@ -228,14 +247,25 @@ func TestCompare(t *testing.T) {
 		"stale Ready after a cold start": {nil, func(s *cluster.State) { s.Now = now.Add(time.Hour) },
 			"worse: Node n1: Ready > no recent heartbeat"},
 		"left at zero": {nil, func(s *cluster.State) {
-			s.Deployments[0].Spec.Replicas, s.Deployments[0].Status.ReadyReplicas = ptr[int32](0), 0
+			s.Deployments[2].Spec.Replicas, s.Deployments[2].Status.ReadyReplicas = ptr[int32](0), 0
 		},
 			"changed: Deployment shop/web: 2/2 ready > 0/0 ready"},
-		"not ready": {nil, func(s *cluster.State) { s.Deployments[0].Status.ReadyReplicas = 0 },
+		"not ready": {nil, func(s *cluster.State) { s.Deployments[2].Status.ReadyReplicas = 0 },
 			"worse: Deployment shop/web: 2/2 ready > 0/2 ready"},
 		"Pods gone, status not updated": {nil, func(s *cluster.State) { s.Pods = s.Pods[:3] },
 			"worse: Deployment shop/web: 2/2 ready > 0/2 ready"},
-		"already broken": {func(s *cluster.State) { s.Deployments[0].Status.ReadyReplicas = 1 }, func(s *cluster.State) { s.Deployments[0].Status.ReadyReplicas = 1 },
+		"Pod state from before the reboot": {nil, func(s *cluster.State) {
+			s.Nodes[0].Status.NodeInfo.BootID = "boot-2"
+			for i, started := range []time.Time{now.Add(-time.Hour), now.Add(time.Minute)} {
+				p := &s.Pods[3+i]
+				p.Spec.NodeName = "n1"
+				p.Status.ContainerStatuses = []core.ContainerStatus{{State: core.ContainerState{Running: &core.ContainerStateRunning{StartedAt: meta.NewTime(started)}}}}
+			}
+		}, "worse: Deployment shop/web: 2/2 ready > 1/2 ready"},
+		"DaemonSet Pod gone, ReplicaSets unreadable": {nil, func(s *cluster.State) {
+			s.Pods, s.ReplicaSets, s.Unread["ReplicaSet"] = slices.Delete(s.Pods, 2, 3), nil, "forbidden"
+		}, "worse: DaemonSet net/net: 1/1 ready > 0/1 ready\nunknown: ReplicaSet"},
+		"already broken": {func(s *cluster.State) { s.Deployments[2].Status.ReadyReplicas = 1 }, func(s *cluster.State) { s.Deployments[2].Status.ReadyReplicas = 1 },
 			"before: Deployment shop/web: 1/2 ready > 1/2 ready"},
 		"autoscaler moved the count": {func(s *cluster.State) { autoscale(s, 2) }, func(s *cluster.State) { autoscale(s, 5) }, ""},
 		"schedule left paused": {nil, func(s *cluster.State) { s.CronJobs[0].Spec.Suspend = ptr(true) },
@@ -248,8 +278,10 @@ func TestCompare(t *testing.T) {
 			"worse: PersistentVolumeClaim shop/data: Bound to pv-1 > being deleted"},
 		"webhook covers less": {nil, func(s *cluster.State) { s.Validating[0].Webhooks[0].NamespaceSelector = except("policy") },
 			"changed: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > fail-closed, backend ready, with different rules or selectors"},
+		"webhook matches fewer versions": {nil, func(s *cluster.State) { s.Validating[0].Webhooks[0].MatchPolicy = ptr(admission.Exact) },
+			"changed: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > fail-closed, backend ready, with different rules or selectors"},
 		"webhook backend down": {nil, func(s *cluster.State) { s.Pods = s.Pods[1:] },
-			"worse: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > fail-closed, no backend ready"},
+			"worse: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > fail-closed, no backend ready\nworse: Deployment policy/gate: 1/1 ready > 0/1 ready"},
 		"webhook not restored": {nil, func(s *cluster.State) { s.Validating = nil },
 			"worse: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > missing"},
 		"operator-run database": {func(s *cluster.State) { s.Pods = append(s.Pods, custom("db-1", true), custom("db-2", true)) }, func(s *cluster.State) { s.Pods = append(s.Pods, custom("db-1", true), custom("db-2", false)) },
@@ -290,6 +322,12 @@ func TestCompare(t *testing.T) {
 	if c, err := Compare(saved(healthy()), restarted); err != nil || len(c.Restarted) != 1 || !c.Clean() {
 		t.Errorf("restart not reported: %+v %v", c, err)
 	}
+	blocked := healthy()
+	blocked.Pods = blocked.Pods[:3]
+	blocked.Deployments[2].Status.Conditions = []apps.DeploymentCondition{{Type: apps.DeploymentReplicaFailure, Status: core.ConditionTrue, Message: "quota exceeded"}}
+	if c, err := Compare(saved(healthy()), blocked); err != nil || len(c.Worse) != 1 || !strings.Contains(c.Worse[0].Note, "quota exceeded") {
+		t.Errorf("the reason was lost: %+v %v", c, err)
+	}
 	other := healthy()
 	other.UID = "cluster-2"
 	if _, err := Compare(saved(healthy()), other); err == nil {
@@ -301,7 +339,7 @@ func TestCompare(t *testing.T) {
 }
 
 func autoscale(s *cluster.State, n int32) {
-	s.Deployments[0].Spec.Replicas, s.Deployments[0].Status.ReadyReplicas = &n, n
+	s.Deployments[2].Spec.Replicas, s.Deployments[2].Status.ReadyReplicas = &n, n
 	for i := int32(2); i < n; i++ {
 		s.Pods = append(s.Pods, pod("shop", fmt.Sprint("web-", i), "web", true, replicaSet("web-1")))
 	}

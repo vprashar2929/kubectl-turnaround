@@ -2,7 +2,6 @@
 package cluster
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -105,8 +104,11 @@ func (s *State) collect(ctx context.Context, c kubernetes.Interface) error {
 	all := meta.ListOptions{}
 	ok := func(kind string, err error) bool {
 		if err != nil {
-			// Only the reason. The full text can carry a URL or token, and it gets saved.
-			s.Unread[kind] = cmp.Or(string(apierrors.ReasonForError(err)), "request failed")
+			// Our own words. The server's text can carry a URL or token, and this gets saved.
+			s.Unread[kind] = "request failed"
+			if apierrors.IsForbidden(err) {
+				s.Unread[kind] = "forbidden"
+			}
 		}
 		return err == nil
 	}

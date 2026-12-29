@@ -98,8 +98,9 @@ func workloads(s *cluster.State) (items []Item) {
 	}
 	running := readyPods(s)
 	add := func(kind string, m meta.ObjectMeta, replicas *int32, ready int32, note string) {
-		if n := running[m.UID]; n < ready && s.Unread["Pod"] == "" && s.Unread["ReplicaSet"] == "" {
-			note = fmt.Sprintf("Kubernetes still reports %d ready, but that may be left over from before the outage.", ready)
+		known := s.Unread["Pod"] == "" && (kind != "Deployment" || s.Unread["ReplicaSet"] == "")
+		if n := running[m.UID]; known && n < ready {
+			note = cmp.Or(note, fmt.Sprintf("Kubernetes still reports %d ready, but that may be left over from before the outage.", ready))
 			ready = n
 		}
 		want := int32(1)

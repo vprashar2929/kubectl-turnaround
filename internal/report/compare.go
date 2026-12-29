@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/vprashar2929/kubectl-turnaround/internal/cluster"
+	core "k8s.io/api/core/v1"
 )
 
 const format = 1
@@ -55,6 +56,7 @@ func Compare(old Saved, s *cluster.State) (Comparison, error) {
 			c.Unknown = append(c.Unknown, kind)
 		}
 	}
+	dropStale(old, s)
 	items, current := Items(s), map[string]Item{}
 	for _, i := range items {
 		current[i.String()] = i
@@ -102,6 +104,25 @@ func Compare(old Saved, s *cluster.State) (Comparison, error) {
 		}
 	}
 	return c, nil
+}
+
+// dropStale clears the readiness of Pods that the API has not updated yet. No
+// container survives a reboot, so on a node that rebooted since the file was
+// saved, one that started before that time is no longer running.
+func dropStale(old Saved, s *cluster.State) {
+	rebooted := map[string]bool{}
+	for _, n := range s.Nodes {
+		rebooted[n.Name] = slices.ContainsFunc(old.Items, func(i Item) bool {
+			return i.Kind == "Node" && i.Name == n.Name && i.BootID != n.Status.NodeInfo.BootID
+		})
+	}
+	for i, p := range s.Pods {
+		if rebooted[p.Spec.NodeName] && slices.ContainsFunc(p.Status.ContainerStatuses, func(c core.ContainerStatus) bool {
+			return c.State.Running != nil && c.State.Running.StartedAt.Time.Before(old.SavedAt)
+		}) {
+			s.Pods[i].Status.Conditions = nil
+		}
+	}
 }
 
 // source names the list an item came from. Custom owners are found through Pods.
