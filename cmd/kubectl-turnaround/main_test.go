@@ -2,58 +2,49 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/vprashar2929/kubectl-turnaround/internal/journal"
-	"github.com/vprashar2929/kubectl-turnaround/internal/run"
 )
 
-func TestOfflineHandoff(t *testing.T) {
+func TestPlanThenVerify(t *testing.T) {
+	suspended := "false"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/namespaces/kube-system":
+			_, _ = fmt.Fprint(w, `{"metadata":{"name":"kube-system","uid":"cluster-1"}}`)
+		case "/apis/batch/v1/cronjobs":
+			_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"namespace":"shop","name":"nightly"},"spec":{"suspend":%s}}]}`, suspended)
+		default:
+			_, _ = fmt.Fprint(w, `{"items":[]}`)
+		}
+	}))
+	defer server.Close()
 	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("KUBECONFIG", dir+"/invalid")
-	path := dir + "/journal"
-	j, e := journal.Open(path, false)
-	if e != nil {
-		t.Fatal(e)
+	config, saved := filepath.Join(dir, "config"), filepath.Join(dir, "before.json")
+	if err := os.WriteFile(config, []byte(`{"apiVersion":"v1","kind":"Config","current-context":"lab",
+		"contexts":[{"name":"lab","context":{"cluster":"lab"}}],"clusters":[{"name":"lab","cluster":{"server":"`+server.URL+`"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	r := run.Record{ID: "handoff", Phase: "Offline", Observed: time.Now(), Checkpoint: "workers off", Pending: "cp3", Confirmations: []string{"worker1"}, Actor: "A", Next: "inspect"}
-	r.Report.Plan.ClusterUID = "target"
-	r.Report.Block("cp3", "pending console check", "verify")
-	if e = j.Save(r); e != nil {
-		t.Fatal(e)
-	}
-	if e = j.Close(); e != nil {
-		t.Fatal(e)
-	}
-	_ = os.Chmod(path, 0400)
-	for _, args := range [][]string{{"status", "--offline"}, {"status", "--offline", "--run", "handoff"}} {
-		var b bytes.Buffer
-		code, e := execute(t.Context(), append(args, "--journal", path), &b, &b)
-		if e != nil || code != 0 || !strings.Contains(b.String(), "handoff") {
-			t.Fatal(e, b.String())
-		}
-		if len(args) > 2 {
-			for _, want := range []string{"workers off", "pending console check", "worker1", "inspect", "cp3", "by A"} {
-				if !strings.Contains(b.String(), want) {
-					t.Error(want, b.String())
-				}
-			}
+	run := func(wantCode int, want string, args ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		code, err := execute(t.Context(), append(args, "--kubeconfig", config), &out, &out)
+		if text := fmt.Sprint(out.String(), err); code != wantCode || !strings.Contains(text, want) {
+			t.Errorf("%v: exit %d, want %d with %q\n%s", args, code, wantCode, want, text)
 		}
 	}
-}
-
-func TestVerificationRedactsJournal(t *testing.T) {
-	r := run.Record{ID: "run", Phase: "Recovering", Actor: "private", Execution: &run.Execution{
-		Boots:        map[string]string{"node": "private-boot"},
-		Snapshot:     &run.Snapshot{Path: "/private/snapshot"},
-		Verification: &run.Verification{Differences: []string{"node missing"}},
-	}}
-	var b bytes.Buffer
-	if err := printVerification(&b, r, true); err != nil || strings.Contains(b.String(), "private") || !strings.Contains(b.String(), "node missing") {
-		t.Fatal(err, b.String())
-	}
+	run(0, "CronJob shop/nightly", "plan", "-o", saved)
+	run(1, "file exists", "plan", "-o", saved)
+	run(0, "Same as before: 1", "verify", "-f", saved)
+	suspended = "true"
+	run(2, `was "active", now "suspended"`, "verify", "-f", saved)
+	run(1, "needs -f", "verify")
+	run(1, "not saved by a compatible version", "verify", "-f", config)
+	run(1, "unknown command", "shutdown")
 }
