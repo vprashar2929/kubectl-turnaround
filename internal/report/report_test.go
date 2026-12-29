@@ -169,7 +169,11 @@ func TestWebhookBackends(t *testing.T) {
 			external(s)
 			s.Validating[0].Webhooks[0].Rules[0] = rule("", "nodes/status", admission.Update)
 		}, false, "blocks node updates"},
-		"static Pod":    {func(s *cluster.State) { s.Deployments = s.Deployments[1:] }, true, "it blocks new system Pods in kube-system, net."},
+		"static Pod": {func(s *cluster.State) { s.Deployments = s.Deployments[1:] }, true, "it blocks new system Pods in kube-system, net."},
+		"run by a bare ReplicaSet": {func(s *cluster.State) {
+			gate := apps.ReplicaSet{ObjectMeta: named("policy", "gate"), Spec: apps.ReplicaSetSpec{Template: s.Deployments[0].Spec.Template}}
+			s.ReplicaSets, s.Deployments = append(s.ReplicaSets, gate), s.Deployments[1:]
+		}, true, "its own replacement Pods"},
 		"all Pods gone": {func(s *cluster.State) { s.Pods = nil }, true, "its own replacement Pods and new system Pods in kube-system, net."},
 	} {
 		s := healthy()
@@ -180,7 +184,7 @@ func TestWebhookBackends(t *testing.T) {
 	}
 	stuck := healthy()
 	stuck.Pods = nil
-	if note := hookItems(stuck)[0].Note; !strings.Contains(note, "kube-system, net") || !strings.Contains(note, "failed calling webhook") {
+	if note := hookItems(stuck)[0].Note; !strings.Contains(note, "kube-system, net") || !strings.Contains(note, `failed calling webhook "gate.example.com"`) {
 		t.Errorf("recovery advice: %q", note)
 	}
 }

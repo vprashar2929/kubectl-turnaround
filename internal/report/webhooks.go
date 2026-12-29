@@ -79,8 +79,9 @@ func (h hook) stuck(s *cluster.State) string {
 	if len(blocks) == 0 {
 		return ""
 	}
+	_, name, _ := strings.Cut(h.name, "/")
 	return "While " + h.service() + " is down, it can block " + strings.Join(blocks, " and ") + "." + h.caveat() +
-		` If their errors say "failed calling webhook", set its failurePolicy to Ignore until they are running, then back to Fail.`
+		` If their errors say 'failed calling webhook "` + name + `"', set its failurePolicy to Ignore until they are running, then back to Fail.`
 }
 
 func (h hook) service() string { return h.client.Service.Namespace + "/" + h.client.Service.Name }
@@ -165,6 +166,11 @@ func templates(s *cluster.State) (all []core.PodTemplateSpec) {
 	}
 	for _, d := range s.Deployments {
 		add(d.Namespace, d.Spec.Template)
+	}
+	for _, r := range s.ReplicaSets { // such as those of Argo Rollouts
+		if o := meta.GetControllerOf(&r); o == nil || o.Kind != "Deployment" {
+			add(r.Namespace, r.Spec.Template)
+		}
 	}
 	for _, d := range s.StatefulSets {
 		add(d.Namespace, d.Spec.Template)

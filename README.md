@@ -64,7 +64,7 @@ Run it again as you fix things. It exits 0 when nothing is worse or changed, 2 w
 | Running Jobs and active CronJobs | They get interrupted, or start before you have checked your data |
 | An API certificate that expires within 30 days | The cluster may not come back after it expires |
 
-`verify` compares nodes, cordons, workload readiness and replica counts, static and operator-managed Pods, CronJobs, volume claims and webhooks. Just after a cold start the API can repeat old states. So a node counts as Ready only with a recent heartbeat, a workload only with Ready Pods that started after the reboot, and a clean result only if it holds for 15 seconds.
+`verify` compares nodes, cordons, workload readiness and replica counts, static and operator-managed Pods, CronJobs, volume claims and webhooks. Just after a cold start the API can repeat old states. So a node needs a recent heartbeat, Pods on a rebooted node must have started after the file was saved, and a clean result has to hold for 15 seconds. This makes a wrong all clear unlikely, not impossible, so check your applications too.
 
 **It cannot check** application data, backups, etcd, DNS, load balancers, storage servers or GitOps tools. It does not compare Jobs or other Pods with the restart policy `Never` or `OnFailure`, which includes KubeVirt virtual machines. Anything your account may not list is reported as not checked. The file contains the names of your workloads, nodes and volumes, but no Secrets, Pod specs or credentials.
 
