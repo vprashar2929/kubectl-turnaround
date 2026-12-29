@@ -2,6 +2,7 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	coordination "k8s.io/api/coordination/v1"
 	core "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -103,7 +105,8 @@ func (s *State) collect(ctx context.Context, c kubernetes.Interface) error {
 	all := meta.ListOptions{}
 	ok := func(kind string, err error) bool {
 		if err != nil {
-			s.Unread[kind] = err.Error()
+			// Only the reason. The full text can carry a URL or token, and it gets saved.
+			s.Unread[kind] = cmp.Or(string(apierrors.ReasonForError(err)), "request failed")
 		}
 		return err == nil
 	}
@@ -112,9 +115,6 @@ func (s *State) collect(ctx context.Context, c kubernetes.Interface) error {
 	}
 	if l, err := c.CoreV1().Nodes().List(ctx, all); ok("Node", err) {
 		s.Nodes = l.Items
-	}
-	if l, err := c.CoordinationV1().Leases(core.NamespaceNodeLease).List(ctx, all); ok("Lease", err) {
-		s.Leases = l.Items
 	}
 	if l, err := c.CoreV1().Pods("").List(ctx, all); ok("Pod", err) {
 		s.Pods = l.Items
@@ -155,5 +155,9 @@ func (s *State) collect(ctx context.Context, c kubernetes.Interface) error {
 	if l, err := c.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, all); ok("ValidatingWebhook", err) {
 		s.Validating = l.Items
 	}
-	return nil
+	// Last, so that slow lists above do not make the heartbeats look old.
+	if l, err := c.CoordinationV1().Leases(core.NamespaceNodeLease).List(ctx, all); ok("Lease", err) {
+		s.Leases = l.Items
+	}
+	return ctx.Err() // an interrupted read must not pass for a complete one
 }

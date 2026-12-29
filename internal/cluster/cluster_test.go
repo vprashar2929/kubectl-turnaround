@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -8,11 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
 func TestReadOnlySendsGets(t *testing.T) {
+	interrupt := func() {}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Errorf("sent %s %s", r.Method, r.URL.Path)
@@ -24,8 +25,9 @@ func TestReadOnlySendsGets(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"kube-system","uid":"cluster-1"}}`)
 		case "/api/v1/pods":
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"pods is forbidden","code":403}`)
+			_, _ = fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"pods is forbidden for token=secret","code":403}`)
 		case "/api/v1/nodes":
+			interrupt()
 			_, _ = fmt.Fprint(w, `{"kind":"NodeList","apiVersion":"v1","items":[{"metadata":{"name":"n1"}}]}`)
 		default:
 			_, _ = fmt.Fprint(w, `{"items":[]}`)
@@ -52,7 +54,7 @@ users: [{name: me, user: {token: secret}}]
 	if s.Context != "lab" || s.UID != "cluster-1" || len(s.Nodes) != 1 {
 		t.Errorf("read context=%q uid=%q nodes=%d", s.Context, s.UID, len(s.Nodes))
 	}
-	if len(s.Unread) != 1 || !strings.Contains(s.Unread["Pod"], "forbidden") {
+	if len(s.Unread) != 1 || s.Unread["Pod"] != "Forbidden" {
 		t.Errorf("unread = %v, want only Pod", s.Unread)
 	}
 	if s.Now.Format("15:04") != "10:00" || s.CertExpiry.IsZero() {
@@ -60,6 +62,12 @@ users: [{name: me, user: {token: secret}}]
 	}
 	if _, err := Read(t.Context(), path, "missing"); err == nil {
 		t.Error("accepted a context that does not exist")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	interrupt = cancel
+	if _, err := Read(ctx, path, ""); err == nil {
+		t.Error("an interrupted read passed for a complete one")
 	}
 
 	post, _ := http.NewRequest(http.MethodPost, server.URL, nil)

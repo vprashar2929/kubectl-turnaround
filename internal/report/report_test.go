@@ -16,6 +16,7 @@ import (
 	core "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 var now = time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
@@ -40,7 +41,7 @@ func pod(namespace, name, app string, ready bool, owner *meta.OwnerReference) co
 }
 
 func replicaSet(name string) *meta.OwnerReference {
-	return &meta.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name}
+	return &meta.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name, UID: types.UID(name)}
 }
 
 func namespace(name string, labels ...string) core.Namespace {
@@ -58,16 +59,23 @@ func healthy() *cluster.State {
 	node.Status.NodeInfo.BootID = "boot-1"
 	node.Status.Conditions = []core.NodeCondition{{Type: core.NodeReady, Status: core.ConditionTrue}}
 	web := apps.Deployment{ObjectMeta: named("shop", "web"), Spec: apps.DeploymentSpec{Replicas: ptr[int32](2)}, Status: apps.DeploymentStatus{ReadyReplicas: 2}}
+	web.UID = "web"
+	webSet := apps.ReplicaSet{ObjectMeta: named("shop", "web-1")}
+	webSet.UID, webSet.OwnerReferences = "web-1", []meta.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "web", Controller: ptr(true)}}
+	network := pod("net", "net-1", "net", true, &meta.OwnerReference{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "net", UID: "net"})
+	network.Spec.PriorityClassName = "system-node-critical"
 	claim := core.PersistentVolumeClaim{ObjectMeta: named("shop", "data")}
 	claim.Spec.VolumeName, claim.Status.Phase = "pv-1", core.ClaimBound
 	return &cluster.State{
 		UID: "cluster-1", Now: now, Unread: map[string]string{},
-		Namespaces:  []core.Namespace{namespace("kube-system"), namespace("policy"), namespace("shop")},
-		Nodes:       []core.Node{node},
-		Leases:      []coordination.Lease{{ObjectMeta: named("kube-node-lease", "n1"), Spec: coordination.LeaseSpec{RenewTime: ptr(meta.NewMicroTime(now))}}},
-		Pods:        []core.Pod{pod("policy", "gate-1", "gate", true, replicaSet("gate")), pod("kube-system", "dns-1", "dns", true, replicaSet("dns"))},
+		Namespaces: []core.Namespace{namespace("kube-system"), namespace("policy"), namespace("net"), namespace("shop")},
+		Nodes:      []core.Node{node},
+		Leases:     []coordination.Lease{{ObjectMeta: named("kube-node-lease", "n1"), Spec: coordination.LeaseSpec{RenewTime: ptr(meta.NewMicroTime(now)), LeaseDurationSeconds: ptr[int32](40)}}},
+		Pods: []core.Pod{pod("policy", "gate-1", "gate", true, replicaSet("gate")), pod("kube-system", "dns-1", "dns", true, replicaSet("dns")), network,
+			pod("shop", "web-1a", "web", true, replicaSet("web-1")), pod("shop", "web-1b", "web", true, replicaSet("web-1"))},
 		Services:    []core.Service{{ObjectMeta: named("policy", "gate"), Spec: core.ServiceSpec{Selector: map[string]string{"app": "gate"}}}},
 		Deployments: []apps.Deployment{web},
+		ReplicaSets: []apps.ReplicaSet{webSet},
 		CronJobs:    []batch.CronJob{{ObjectMeta: named("shop", "nightly")}},
 		Claims:      []core.PersistentVolumeClaim{claim},
 		Validating: []admission.ValidatingWebhookConfiguration{{ObjectMeta: named("", "gate"), Webhooks: []admission.ValidatingWebhook{{
@@ -82,18 +90,20 @@ func rule(group, resource string, op admission.OperationType) admission.RuleWith
 	return admission.RuleWithOperations{Operations: []admission.OperationType{op}, Rule: admission.Rule{APIGroups: []string{group}, APIVersions: []string{"v1"}, Resources: []string{resource}}}
 }
 
+func except(names ...string) *meta.LabelSelector {
+	return &meta.LabelSelector{MatchExpressions: []meta.LabelSelectorRequirement{{Key: core.LabelMetadataName, Operator: meta.LabelSelectorOpNotIn, Values: names}}}
+}
+
 func TestWebhookFindings(t *testing.T) {
-	except := func(names ...string) *meta.LabelSelector {
-		return &meta.LabelSelector{MatchExpressions: []meta.LabelSelectorRequirement{{Key: core.LabelMetadataName, Operator: meta.LabelSelectorOpNotIn, Values: names}}}
-	}
 	for name, test := range map[string]struct {
 		change  func(*admission.ValidatingWebhook)
 		serious bool
 		want    []string // empty when no finding is expected
 	}{
-		"covers everything":       {func(*admission.ValidatingWebhook) {}, true, []string{"its own replacement Pods", "kube-system"}},
+		"covers everything":       {func(*admission.ValidatingWebhook) {}, true, []string{"its own replacement Pods", "system Pods in kube-system, net"}},
 		"skips its own namespace": {func(h *admission.ValidatingWebhook) { h.NamespaceSelector = except("policy") }, true, []string{"kube-system"}},
-		"skips both":              {func(h *admission.ValidatingWebhook) { h.NamespaceSelector = except("policy", "kube-system") }, false, []string{"policy/gate is running"}},
+		"forgets the network":     {func(h *admission.ValidatingWebhook) { h.NamespaceSelector = except("policy", "kube-system") }, true, []string{"system Pods in net."}},
+		"skips all of them":       {func(h *admission.ValidatingWebhook) { h.NamespaceSelector = except("policy", "kube-system", "net") }, false, []string{"policy/gate is running"}},
 		"skips by Pod label": {func(h *admission.ValidatingWebhook) {
 			h.ObjectSelector = &meta.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
 		}, false, []string{"policy/gate is running"}},
@@ -105,7 +115,7 @@ func TestWebhookFindings(t *testing.T) {
 			h.Rules[0] = rule("coordination.k8s.io", "leases", admission.Update)
 		}, true, []string{"node heartbeats"}},
 		"wildcard with exclusions": {func(h *admission.ValidatingWebhook) {
-			h.Rules[0], h.NamespaceSelector = rule("*", "*/*", "*"), except("policy", "kube-system", "kube-node-lease")
+			h.Rules[0], h.NamespaceSelector = rule("*", "*/*", "*"), except("policy", "kube-system", "net", "kube-node-lease")
 		}, true, []string{"node updates"}},
 		"match conditions": {func(h *admission.ValidatingWebhook) { h.MatchConditions = []admission.MatchCondition{{Name: "x"}} }, true, []string{"does not evaluate"}},
 		"external address": {func(h *admission.ValidatingWebhook) {
@@ -136,6 +146,23 @@ func TestWebhookFindings(t *testing.T) {
 				t.Error("printed the URL's token")
 			}
 		})
+	}
+}
+
+func TestWebhookBackends(t *testing.T) {
+	for name, test := range map[string]struct {
+		change func(*cluster.State)
+		want   string
+	}{
+		"outside the cluster":  {func(s *cluster.State) { s.Services[0].Spec.Selector = nil }, "cannot inspect"},
+		"static Pod":           {func(s *cluster.State) { s.Pods[0].Annotations = map[string]string{core.MirrorPodAnnotationKey: "x"} }, "blocks new system Pods"},
+		"no Pod left to check": {func(s *cluster.State) { s.Pods = s.Pods[1:] }, "possibly its own"},
+	} {
+		s := healthy()
+		test.change(s)
+		if found := Findings(s); !strings.Contains(found[0].Why, test.want) {
+			t.Errorf("%s: %q missing from %s", name, test.want, found[0].Why)
+		}
 	}
 }
 
@@ -206,6 +233,8 @@ func TestCompare(t *testing.T) {
 			"changed: Deployment shop/web: 2/2 ready > 0/0 ready"},
 		"not ready": {nil, func(s *cluster.State) { s.Deployments[0].Status.ReadyReplicas = 0 },
 			"worse: Deployment shop/web: 2/2 ready > 0/2 ready"},
+		"Pods gone, status not updated": {nil, func(s *cluster.State) { s.Pods = s.Pods[:3] },
+			"worse: Deployment shop/web: 2/2 ready > 0/2 ready"},
 		"already broken": {func(s *cluster.State) { s.Deployments[0].Status.ReadyReplicas = 1 }, func(s *cluster.State) { s.Deployments[0].Status.ReadyReplicas = 1 },
 			"before: Deployment shop/web: 1/2 ready > 1/2 ready"},
 		"autoscaler moved the count": {func(s *cluster.State) { autoscale(s, 2) }, func(s *cluster.State) { autoscale(s, 5) }, ""},
@@ -215,12 +244,24 @@ func TestCompare(t *testing.T) {
 			"changed: PersistentVolumeClaim shop/data: Bound to pv-1 > Bound to pv-2"},
 		"volume lost": {nil, func(s *cluster.State) { s.Claims[0].Status.Phase = core.ClaimLost },
 			"worse: PersistentVolumeClaim shop/data: Bound to pv-1 > Lost"},
+		"volume being deleted": {nil, func(s *cluster.State) { s.Claims[0].DeletionTimestamp = ptr(meta.NewTime(now)) },
+			"worse: PersistentVolumeClaim shop/data: Bound to pv-1 > being deleted"},
+		"webhook covers less": {nil, func(s *cluster.State) { s.Validating[0].Webhooks[0].NamespaceSelector = except("policy") },
+			"changed: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > fail-closed, backend ready, with different rules or selectors"},
 		"webhook backend down": {nil, func(s *cluster.State) { s.Pods = s.Pods[1:] },
 			"worse: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > fail-closed, no backend ready"},
 		"webhook not restored": {nil, func(s *cluster.State) { s.Validating = nil },
 			"worse: ValidatingWebhook gate/gate.example.com: fail-closed, backend ready > missing"},
 		"operator-run database": {func(s *cluster.State) { s.Pods = append(s.Pods, custom("db-1", true), custom("db-2", true)) }, func(s *cluster.State) { s.Pods = append(s.Pods, custom("db-1", true), custom("db-2", false)) },
 			"worse: Cluster shop/db: 2/2 ready > 1/2 ready"},
+		"standalone Pod stopped": {func(s *cluster.State) { s.Pods = append(s.Pods, pod("shop", "tool", "", true, nil)) }, func(s *cluster.State) {
+			s.Pods = append(s.Pods, pod("shop", "tool", "", false, nil))
+			s.Pods[len(s.Pods)-1].Status.Phase = core.PodFailed
+		}, "worse: Pod shop/tool: 1/1 ready > not running"},
+		"build finished": {func(s *cluster.State) {
+			s.Pods = append(s.Pods, custom("build", true))
+			s.Pods[len(s.Pods)-1].Spec.RestartPolicy = core.RestartPolicyNever
+		}, nil, ""},
 		"no longer readable": {nil, func(s *cluster.State) { s.Deployments, s.Unread["Deployment"] = nil, "forbidden" }, "unknown: Deployment"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -261,5 +302,8 @@ func TestCompare(t *testing.T) {
 
 func autoscale(s *cluster.State, n int32) {
 	s.Deployments[0].Spec.Replicas, s.Deployments[0].Status.ReadyReplicas = &n, n
+	for i := int32(2); i < n; i++ {
+		s.Pods = append(s.Pods, pod("shop", fmt.Sprint("web-", i), "web", true, replicaSet("web-1")))
+	}
 	s.Autoscalers = []autoscaling.HorizontalPodAutoscaler{{ObjectMeta: named("shop", "web"), Spec: autoscaling.HorizontalPodAutoscalerSpec{ScaleTargetRef: autoscaling.CrossVersionObjectReference{Kind: "Deployment", Name: "web"}}}}
 }

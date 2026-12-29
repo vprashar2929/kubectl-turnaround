@@ -12,14 +12,16 @@ import (
 )
 
 func TestPlanThenVerify(t *testing.T) {
-	suspended := "false"
+	settle = 0
+	suspended := []string{"false"} // one per read, the last one repeats
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/namespaces/kube-system":
 			_, _ = fmt.Fprint(w, `{"metadata":{"name":"kube-system","uid":"cluster-1"}}`)
 		case "/apis/batch/v1/cronjobs":
-			_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"namespace":"shop","name":"nightly"},"spec":{"suspend":%s}}]}`, suspended)
+			_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"namespace":"shop","name":"nightly"},"spec":{"suspend":%s}}]}`, suspended[0])
+			suspended = suspended[min(1, len(suspended)-1):]
 		default:
 			_, _ = fmt.Fprint(w, `{"items":[]}`)
 		}
@@ -42,7 +44,7 @@ func TestPlanThenVerify(t *testing.T) {
 	run(0, "CronJob shop/nightly", "plan", "-o", saved)
 	run(1, "file exists", "plan", "-o", saved)
 	run(0, "Same as before: 1", "verify", "-f", saved)
-	suspended = "true"
+	suspended = []string{"false", "true"} // a clean result that does not hold
 	run(2, `was "active", now "suspended"`, "verify", "-f", saved)
 	run(1, "needs -f", "verify")
 	run(1, "not saved by a compatible version", "verify", "-f", config)

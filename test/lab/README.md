@@ -52,12 +52,18 @@ Expect `verify` to exit 0. Retries can take a minute or two. Remove the webhook 
 
 ### Result on 29 December 2026
 
-One run with Kubernetes 1.35.12, by the same operator on both sides of the outage.
+Two runs with Kubernetes 1.35.12, by the same operator on both sides of each outage. The first followed the steps above.
 
 - `plan` gave the warning before the shutdown. Lima showed all five cluster VMs stopped.
 - 75 seconds after every node was Ready and uncordoned, the webhook and CoreDNS had no Pods. Flannel, kube-proxy and the NFS driver were missing on both workers.
 - `verify` named the webhook, the cordons, the stopped application, the paused schedule and, later, the weakened webhook policy.
 - After the steps above, `verify` found no differences and the stored order was unchanged.
+
+In the second run the webhook skipped `gate` and `kube-system`, but not `kube-flannel`.
+
+- `plan` warned that it blocks new system Pods in `kube-flannel`.
+- 45 seconds after the restart, Flannel was missing on both workers. The webhook's Pod was stuck there without a network, so neither could start.
+- `verify` named the webhook. After its advice and restoring the application, it found no differences and the stored order was unchanged.
 
 ## Build the lab
 

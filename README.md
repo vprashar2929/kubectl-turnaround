@@ -30,8 +30,8 @@ kubectl turnaround plan -o before.json
 ```text
 Could stop the restart or lose data
   ValidatingWebhook gate/gate.turnaround.example
-    While gate/gate is down, it blocks its own replacement Pods and new kube-system Pods such as DNS and kube-proxy. ...
-    -> Exclude kube-system and the webhook's own namespace, or plan to set its failurePolicy to Ignore during recovery and back to Fail afterwards.
+    While gate/gate is down, it blocks its own replacement Pods and new system Pods in kube-flannel, kube-system. ...
+    -> Change its rules or selectors to skip them, or plan to set its failurePolicy to Ignore during recovery and back to Fail afterwards.
 ```
 
 **2. Shut down and restart** using your own runbook.
@@ -51,7 +51,7 @@ Changed
 Same as before: 27
 ```
 
-Run it again as you fix things. It exits 0 when nothing is worse or changed, 2 when something is and 1 on errors. A file saved before an unplanned outage works the same way.
+Run it again as you fix things. It exits 0 when nothing is worse or changed, 2 when something is or could not be compared, and 1 on errors. A file saved before an unplanned outage works the same way.
 
 ## What it checks
 
@@ -64,9 +64,9 @@ Run it again as you fix things. It exits 0 when nothing is worse or changed, 2 w
 | Running Jobs and active CronJobs | They get interrupted, or start before you have checked your data |
 | An API certificate that expires within 30 days | The cluster may not come back after it expires |
 
-`verify` compares nodes, cordons, workload readiness and replica counts, static and operator-managed Pods, CronJobs, volume claims and webhooks. A node counts as Ready only with a recent heartbeat, because the API can repeat old states just after a cold start.
+`verify` compares nodes, cordons, workload readiness and replica counts, static and operator-managed Pods, CronJobs, volume claims and webhooks. Just after a cold start the API can repeat old states. So a node counts as Ready only with a recent heartbeat, a workload only with Ready Pods behind it, and a clean result only if it holds for 15 seconds.
 
-**It cannot check** application data, backups, etcd, DNS, load balancers, storage servers or GitOps tools. Anything your account may not list is reported as not checked. The file contains the names of your workloads, nodes and volumes, but no Secrets, Pod specs or credentials.
+**It cannot check** application data, backups, etcd, DNS, load balancers, storage servers or GitOps tools. It does not compare Jobs or other Pods that are not set to restart, which includes KubeVirt virtual machines. Anything your account may not list is reported as not checked. The file contains the names of your workloads, nodes and volumes, but no Secrets, Pod specs or credentials.
 
 ## What comes next
 

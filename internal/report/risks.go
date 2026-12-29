@@ -31,23 +31,19 @@ func Findings(s *cluster.State) (found []Finding) {
 		if !h.failClosed {
 			continue
 		}
-		caveat := ""
-		if h.conditions {
-			caveat = " Its matchConditions may exclude some of these. Turnaround does not evaluate them."
-		}
 		subject := h.kind + " " + h.name
-		if h.client.Service == nil {
+		if address := h.external(s); address != "" {
 			if h.matches("", "pods", admission.Create) {
-				add(false, subject, "New Pods need approval from "+host(h.client.URL)+"."+caveat, "Make sure it is reachable before you restart the cluster.")
+				add(false, subject, "New Pods need approval from "+address+", which Turnaround cannot inspect."+h.caveat(), "Make sure it is reachable before you restart the cluster.")
 			}
 			continue
 		}
 		pods, _ := h.backend(s)
 		if blocks := h.blocks(s, pods); len(blocks) > 0 {
-			add(true, subject, "While "+h.service()+" is down, it blocks "+strings.Join(blocks, " and ")+". A drain or node shutdown can remove that service's Pods, and then the cluster may not recover by itself."+caveat,
-				"Exclude kube-system and the webhook's own namespace, or plan to set its failurePolicy to Ignore during recovery and back to Fail afterwards.")
+			add(true, subject, "While "+h.service()+" is down, it blocks "+strings.Join(blocks, " and ")+". A drain or node shutdown can remove that service's Pods, and then the cluster may not recover by itself."+h.caveat(),
+				"Change its rules or selectors to skip them, or plan to set its failurePolicy to Ignore during recovery and back to Fail afterwards.")
 		} else if h.matches("", "pods", admission.Create) {
-			add(false, subject, "Some new Pods cannot be created until "+h.service()+" is running."+caveat, "Start "+h.service()+" before the applications that depend on it.")
+			add(false, subject, "Some new Pods cannot be created until "+h.service()+" is running."+h.caveat(), "Start "+h.service()+" before the applications that depend on it.")
 		}
 	}
 

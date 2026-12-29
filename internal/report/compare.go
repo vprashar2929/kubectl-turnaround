@@ -50,13 +50,13 @@ func Compare(old Saved, s *cluster.State) (Comparison, error) {
 		return c, errors.New("this is a different cluster from the one in the file")
 	}
 	unknown := func(kind string) bool { return old.Unread[kind] != "" || s.Unread[kind] != "" }
-	for _, kind := range []string{"Node", "Lease", "Pod", "Deployment", "ReplicaSet", "StatefulSet", "DaemonSet", "CronJob", "PersistentVolumeClaim", "Service", "MutatingWebhook", "ValidatingWebhook"} {
+	for _, kind := range []string{"Node", "Lease", "Pod", "Deployment", "ReplicaSet", "StatefulSet", "DaemonSet", "CronJob", "PersistentVolumeClaim", "HorizontalPodAutoscaler", "Service", "MutatingWebhook", "ValidatingWebhook"} {
 		if unknown(kind) {
 			c.Unknown = append(c.Unknown, kind)
 		}
 	}
-	current := map[string]Item{}
-	for _, i := range Items(s) {
+	items, current := Items(s), map[string]Item{}
+	for _, i := range items {
 		current[i.String()] = i
 	}
 	known := map[string]bool{}
@@ -68,6 +68,11 @@ func Compare(old Saved, s *cluster.State) (Comparison, error) {
 		}
 		if !found {
 			now = Item{Kind: was.Kind, Namespace: was.Namespace, Name: was.Name, State: "missing"}
+			if source(was.Kind) == "Pod" { // it may still be listed as Failed
+				now.State = "not running"
+			}
+		} else if was.Scope != now.Scope {
+			now.State += ", with different rules or selectors"
 		}
 		change := Change{now, was.State}
 		if was.Kind == "Node" && found {
@@ -91,7 +96,7 @@ func Compare(old Saved, s *cluster.State) (Comparison, error) {
 			c.Same++
 		}
 	}
-	for _, now := range Items(s) {
+	for _, now := range items {
 		if !known[now.String()] && !unknown(source(now.Kind)) {
 			c.Changed = append(c.Changed, Change{now, "absent"})
 		}

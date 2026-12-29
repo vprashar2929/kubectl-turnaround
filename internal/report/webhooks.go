@@ -1,6 +1,9 @@
 package report
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -19,19 +22,19 @@ type hook struct {
 	rules      []admission.RuleWithOperations
 	namespaces *meta.LabelSelector
 	objects    *meta.LabelSelector
-	conditions bool
+	conditions []admission.MatchCondition
 }
 
 func hooks(s *cluster.State) (all []hook) {
 	closed := func(p *admission.FailurePolicyType) bool { return p == nil || *p == admission.Fail }
 	for _, c := range s.Mutating {
 		for _, h := range c.Webhooks {
-			all = append(all, hook{"MutatingWebhook", c.Name + "/" + h.Name, closed(h.FailurePolicy), h.ClientConfig, h.Rules, h.NamespaceSelector, h.ObjectSelector, len(h.MatchConditions) > 0})
+			all = append(all, hook{"MutatingWebhook", c.Name + "/" + h.Name, closed(h.FailurePolicy), h.ClientConfig, h.Rules, h.NamespaceSelector, h.ObjectSelector, h.MatchConditions})
 		}
 	}
 	for _, c := range s.Validating {
 		for _, h := range c.Webhooks {
-			all = append(all, hook{"ValidatingWebhook", c.Name + "/" + h.Name, closed(h.FailurePolicy), h.ClientConfig, h.Rules, h.NamespaceSelector, h.ObjectSelector, len(h.MatchConditions) > 0})
+			all = append(all, hook{"ValidatingWebhook", c.Name + "/" + h.Name, closed(h.FailurePolicy), h.ClientConfig, h.Rules, h.NamespaceSelector, h.ObjectSelector, h.MatchConditions})
 		}
 	}
 	return all
@@ -39,7 +42,7 @@ func hooks(s *cluster.State) (all []hook) {
 
 func hookItems(s *cluster.State) (items []Item) {
 	for _, h := range hooks(s) {
-		i := Item{Kind: h.kind, Name: h.name, State: "ignores failures", Healthy: true}
+		i := Item{Kind: h.kind, Name: h.name, State: "ignores failures", Healthy: true, Scope: h.scope()}
 		if h.failClosed {
 			i.State = "fail-closed"
 			if pods, known := h.backend(s); known {
@@ -56,33 +59,57 @@ func hookItems(s *cluster.State) (items []Item) {
 	return items
 }
 
-// stuck explains what a webhook without a backend is holding up.
+// scope changes when someone narrows or widens what the webhook covers.
+func (h hook) scope() string {
+	data, _ := json.Marshal([]any{h.rules, h.namespaces, h.objects, h.conditions})
+	return fmt.Sprintf("%x", sha256.Sum256(data))[:12]
+}
+
+func (h hook) caveat() string {
+	if len(h.conditions) == 0 {
+		return ""
+	}
+	return " Its matchConditions may exclude some of these. Turnaround does not evaluate them."
+}
+
+// stuck explains what a webhook without a backend may be holding up.
 func (h hook) stuck(s *cluster.State, pods []core.Pod) string {
 	blocks := h.blocks(s, pods)
 	if len(blocks) == 0 {
 		return ""
 	}
-	return "While " + h.service() + " is down, it blocks " + strings.Join(blocks, " and ") +
-		". If they do not recover, set its failurePolicy to Ignore until they are running, then back to Fail."
+	return "While " + h.service() + " is down, it can block " + strings.Join(blocks, " and ") + "." + h.caveat() +
+		" If their errors name this webhook, set its failurePolicy to Ignore until they are running, then back to Fail."
 }
 
 func (h hook) service() string { return h.client.Service.Namespace + "/" + h.client.Service.Name }
 
-// backend finds the Pods behind the webhook. It is unknown for external
-// URLs, Services without a selector and anything we could not list.
+// external names a backend that is not a set of Pods: a URL, or a Service
+// without a selector.
+func (h hook) external(s *cluster.State) string {
+	if h.client.Service == nil {
+		return host(h.client.URL)
+	}
+	for _, svc := range s.Services {
+		if svc.Namespace == h.client.Service.Namespace && svc.Name == h.client.Service.Name && len(svc.Spec.Selector) == 0 {
+			return h.service()
+		}
+	}
+	return ""
+}
+
+// backend finds the Pods behind the webhook, including finished ones, whose
+// labels still show what a replacement looks like.
 func (h hook) backend(s *cluster.State) (pods []core.Pod, known bool) {
-	if h.client.Service == nil || s.Unread["Service"] != "" || s.Unread["Pod"] != "" {
+	if h.external(s) != "" || s.Unread["Service"] != "" || s.Unread["Pod"] != "" {
 		return nil, false
 	}
 	for _, svc := range s.Services {
 		if svc.Namespace != h.client.Service.Namespace || svc.Name != h.client.Service.Name {
 			continue
 		}
-		if len(svc.Spec.Selector) == 0 {
-			return nil, false
-		}
 		for _, p := range s.Pods {
-			if p.Namespace == svc.Namespace && !finished(p) && labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(p.Labels)) {
+			if p.Namespace == svc.Namespace && labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(p.Labels)) {
 				pods = append(pods, p)
 			}
 		}
@@ -93,15 +120,26 @@ func (h hook) backend(s *cluster.State) (pods []core.Pod, known bool) {
 // blocks lists what a cold start needs that this webhook must approve first.
 func (h hook) blocks(s *cluster.State, backend []core.Pod) (what []string) {
 	if h.matches("", "pods", admission.Create) {
-		ns := h.client.Service.Namespace
-		// With no Pod left to inspect, only an object selector leaves doubt.
-		if h.inNamespace(s, ns) && (len(backend) == 0 || slices.ContainsFunc(backend, func(p core.Pod) bool { return selects(h.objects, p.Labels) })) {
-			what = append(what, "its own replacement Pods")
+		covers := func(p core.Pod) bool { // static Pods start without approval
+			return p.Annotations[core.MirrorPodAnnotationKey] == "" && selects(h.objects, p.Labels) && h.inNamespace(s, p.Namespace)
 		}
-		if ns != meta.NamespaceSystem && h.inNamespace(s, meta.NamespaceSystem) && slices.ContainsFunc(s.Pods, func(p core.Pod) bool {
-			return p.Namespace == meta.NamespaceSystem && p.Annotations[core.MirrorPodAnnotationKey] == "" && selects(h.objects, p.Labels)
-		}) {
-			what = append(what, "new kube-system Pods such as DNS and kube-proxy")
+		if slices.ContainsFunc(backend, covers) {
+			what = append(what, "its own replacement Pods")
+		} else if len(backend) == 0 && h.inNamespace(s, h.client.Service.Namespace) {
+			what = append(what, "possibly its own replacement Pods")
+		}
+		var system []string
+		for _, p := range s.Pods {
+			own := slices.ContainsFunc(backend, func(b core.Pod) bool { return b.Namespace == p.Namespace && b.Name == p.Name })
+			// Networking and DNS often run outside kube-system, with these priorities.
+			critical := p.Namespace == meta.NamespaceSystem || strings.HasPrefix(p.Spec.PriorityClassName, "system-")
+			if critical && !own && !slices.Contains(system, p.Namespace) && covers(p) {
+				system = append(system, p.Namespace)
+			}
+		}
+		if len(system) > 0 {
+			slices.Sort(system)
+			what = append(what, "new system Pods in "+strings.Join(system, ", "))
 		}
 	}
 	node := h.matches("", "nodes", admission.Create) || h.matches("", "nodes", admission.Update) || h.matches("", "nodes/status", admission.Update)

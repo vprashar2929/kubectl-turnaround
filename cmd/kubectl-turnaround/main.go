@@ -28,7 +28,12 @@ Usage
   kubectl turnaround verify -f FILE     Compare the cluster with the saved state
 
 Both accept --kubeconfig FILE and --context NAME.
-verify exits 0 if nothing got worse or changed, 2 if something did, 1 on errors.`
+verify exits 0 if nothing got worse or changed, 2 if something did or could not
+be compared, 1 on errors.`
+
+// settle is how long a clean result has to hold. Just after a restart, a node
+// can be back while the API still shows the old state of its Pods.
+var settle = 15 * time.Second
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -109,11 +114,23 @@ func verify(ctx context.Context, file, kubeconfig, contextName string, out io.Wr
 	if err = json.Unmarshal(data, &saved); err != nil {
 		return 1, fmt.Errorf("%s is not a file saved by plan: %w", file, err)
 	}
-	s, err := cluster.Read(ctx, kubeconfig, contextName)
-	if err != nil {
-		return 1, err
+	compare := func() (c report.Comparison, err error) {
+		s, err := cluster.Read(ctx, kubeconfig, contextName)
+		if err != nil {
+			return c, err
+		}
+		return report.Compare(saved, s)
 	}
-	c, err := report.Compare(saved, s)
+	c, err := compare()
+	if err == nil && c.Clean() {
+		_, _ = fmt.Fprintf(out, "No differences yet. Checking again in %s.\n", settle)
+		select {
+		case <-ctx.Done():
+			return 1, ctx.Err()
+		case <-time.After(settle):
+		}
+		c, err = compare()
+	}
 	if err != nil {
 		return 1, err
 	}

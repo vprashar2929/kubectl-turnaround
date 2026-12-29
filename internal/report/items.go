@@ -13,6 +13,7 @@ import (
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Item is one thing that should look the same after the outage.
@@ -23,15 +24,13 @@ type Item struct {
 	State     string `json:"state"`
 	Healthy   bool   `json:"healthy"`
 	BootID    string `json:"bootID,omitempty"` // nodes only, changes on every restart
+	Scope     string `json:"scope,omitempty"`  // webhooks only, a hash of what they cover
 	Note      string `json:"-"`
 }
 
 func (i Item) String() string {
 	return i.Kind + " " + strings.TrimPrefix(i.Namespace+"/"+i.Name, "/")
 }
-
-// A node renews its Lease every 10 seconds by default.
-const heartbeatLimit = time.Minute
 
 const cordoned = ", cordoned"
 
@@ -49,6 +48,9 @@ func Items(s *cluster.State) []Item {
 		if c.Status.Phase == core.ClaimBound {
 			i.State, i.Healthy = "Bound to "+c.Spec.VolumeName, true
 		}
+		if c.DeletionTimestamp != nil { // it stays Bound until its last Pod stops
+			i.State, i.Healthy = "being deleted", false
+		}
 		items = append(items, i)
 	}
 	// Webhooks and nodes come first because they explain problems further down.
@@ -62,10 +64,10 @@ func Items(s *cluster.State) []Item {
 }
 
 func nodes(s *cluster.State) (items []Item) {
-	heartbeat := map[string]time.Time{}
+	expires := map[string]time.Time{}
 	for _, l := range s.Leases {
-		if l.Spec.RenewTime != nil {
-			heartbeat[l.Name] = l.Spec.RenewTime.Time
+		if l.Spec.RenewTime != nil && l.Spec.LeaseDurationSeconds != nil {
+			expires[l.Name] = l.Spec.RenewTime.Add(time.Duration(*l.Spec.LeaseDurationSeconds) * time.Second)
 		}
 	}
 	for _, n := range s.Nodes {
@@ -76,8 +78,8 @@ func nodes(s *cluster.State) (items []Item) {
 			}
 		}
 		// Right after a cold start the API still repeats what it knew before
-		// the outage, so Ready only counts with a recent heartbeat.
-		if last := heartbeat[n.Name]; i.Healthy && s.Unread["Lease"] == "" && s.Now.Sub(last) > heartbeatLimit {
+		// the outage, so Ready only counts while the node's Lease is valid.
+		if i.Healthy && s.Unread["Lease"] == "" && s.Now.After(expires[n.Name]) {
 			i.State, i.Healthy = "no recent heartbeat", false
 			i.Note = "Kubernetes still lists this node as Ready, but that may be left over from before the outage."
 		}
@@ -94,7 +96,12 @@ func workloads(s *cluster.State) (items []Item) {
 	for _, h := range s.Autoscalers {
 		autoscaled[h.Namespace+"/"+h.Spec.ScaleTargetRef.Kind+"/"+h.Spec.ScaleTargetRef.Name] = true
 	}
+	running := readyPods(s)
 	add := func(kind string, m meta.ObjectMeta, replicas *int32, ready int32, note string) {
+		if n := running[m.UID]; n < ready && s.Unread["Pod"] == "" && s.Unread["ReplicaSet"] == "" {
+			note = fmt.Sprintf("Kubernetes still reports %d ready, but that may be left over from before the outage.", ready)
+			ready = n
+		}
 		want := int32(1)
 		if replicas != nil {
 			want = *replicas
@@ -130,13 +137,31 @@ func workloads(s *cluster.State) (items []Item) {
 	return items
 }
 
+// readyPods counts the Ready Pods behind each controller. After a cold start,
+// or when the controller manager stalls, a workload's own status can be old.
+func readyPods(s *cluster.State) map[types.UID]int32 {
+	n := map[types.UID]int32{}
+	for _, p := range s.Pods {
+		if o := meta.GetControllerOf(&p); o != nil && podReady(p) {
+			n[o.UID]++
+		}
+	}
+	for _, r := range s.ReplicaSets {
+		if o := meta.GetControllerOf(&r); o != nil {
+			n[o.UID] += n[r.UID]
+		}
+	}
+	return n
+}
+
 // loosePods covers Pods that no built-in workload reports on: static
 // control-plane Pods, standalone Pods and Pods run directly by an operator.
+// It skips Pods that are meant to finish, such as builds and workflow steps.
 func loosePods(s *cluster.State) (items []Item) {
 	type count struct{ ready, total int }
 	counts := map[Item]count{}
 	for _, p := range s.Pods {
-		if finished(p) {
+		if finished(p) || p.Spec.RestartPolicy == core.RestartPolicyNever || p.Spec.RestartPolicy == core.RestartPolicyOnFailure {
 			continue
 		}
 		key := Item{Kind: "Pod", Namespace: p.Namespace, Name: p.Name}
@@ -168,7 +193,7 @@ func finished(p core.Pod) bool {
 }
 
 func podReady(p core.Pod) bool {
-	return p.DeletionTimestamp == nil && slices.ContainsFunc(p.Status.Conditions, func(c core.PodCondition) bool {
+	return p.DeletionTimestamp == nil && !finished(p) && slices.ContainsFunc(p.Status.Conditions, func(c core.PodCondition) bool {
 		return c.Type == core.PodReady && c.Status == core.ConditionTrue
 	})
 }
