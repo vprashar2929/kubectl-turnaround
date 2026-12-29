@@ -1,64 +1,77 @@
 # Turnaround
 
-Turnaround is a `kubectl` plugin that orchestrates safe, planned, whole-cluster shutdowns and verified recovery for Kubernetes clusters. It checks what will go offline, saves the plan outside the cluster and records each change so another operator can inspect the run even when the API is unreachable.
+Turnaround is a `kubectl` plugin for planned, whole-cluster shutdowns. It answers two questions.
 
-> **Experimental.** Currently validated on kubeadm-based lab clusters only. Production use is not yet recommended.
->
-> Preparing a run takes applications and cluster DNS offline. The separate `shutdown` command powers off real machines. Keep the management host, load balancer, storage and VM console available throughout the outage.
+- **Will my cluster come back?** `plan` warns about things that can stop a restart and saves the current state to a file.
+- **Did it?** `verify` compares the cluster with that file and separates what the outage broke from what was already broken.
 
-## Build from source
+**This release only reads the cluster.** It refuses to send anything except GET requests. You cordon, drain, power off and power on yourself. It needs a kubeconfig and nothing installed in the cluster.
 
-From the repository root on macOS or Linux, use Go 1.26.1 or newer, Make and kubectl.
+> **Experimental.** Tested through a full shutdown of one kubeadm lab cluster. On K3s, only `plan` and `verify` have been tried, without a shutdown.
+
+## Install
+
+You need Go 1.26.1 or newer, Make and kubectl.
 
 ```sh
 make build
 export PATH="$PWD/bin:$PATH"
 kubectl turnaround --help
-kubectl turnaround plan --help
 ```
 
-These commands work without a cluster. You can also run `bin/kubectl-turnaround` directly.
+## Use it
 
-## Inspect a cluster
-
-From a laptop or management VM with a trusted kubeconfig, run the following against your current context.
+**1. Before the shutdown, while everything still runs**, save the state. Copy the file somewhere that stays on during the outage.
 
 ```sh
-kubectl turnaround plan
+kubectl turnaround plan -o before.json
 ```
 
-Use `--context NAME` for one invocation or `--kubeconfig FILE` to select one file. Check the displayed context, API endpoint and `kube-system` UID. This first inspection shows nodes, workloads and storage without SSH or changes to the cluster. It saves a **Blocked** run locally and exits **2**. Review the missing checks and [supply the remaining inputs](docs/operations.md#plan-inputs) to get a plan you can approve.
+```text
+Could stop the restart or lose data
+  ValidatingWebhook gate/gate.turnaround.example
+    While gate/gate is down, it blocks its own replacement Pods and new system Pods in kube-flannel, kube-system. ...
+    -> Change its rules or selectors to skip them, or plan to set its failurePolicy to Ignore during recovery and back to Fail afterwards.
+```
 
-## How a maintenance window works
+**2. Shut down and restart** using your own runbook.
 
-| Command | Effect |
+**3. After the restart**, compare. Whoever does the recovery needs only the file and a kubeconfig for the cluster.
+
+```sh
+kubectl turnaround verify -f before.json
+```
+
+```text
+Nodes restarted since then: 5 of 5
+
+Changed
+  CronJob orders/nightly: was "active", now "suspended"
+
+Same as before: 27
+```
+
+Run it again as you fix things. It exits 0 when nothing is worse or changed, 2 when something is or could not be compared, and 1 on errors. A file saved before an unplanned outage works the same way.
+
+## What it checks
+
+| `plan` warns about | Why |
 | --- | --- |
-| `kubectl turnaround plan` | Inspect Kubernetes. With the full inputs, also check hosts, etcd, execution permissions and backup evidence. A blocked plan has no approval digest. |
-| `kubectl turnaround prepare` | Recheck the approved plan, export and check an etcd snapshot, suspend schedules, scale down approved writers, cordon nodes and drain eligible Pods. This interrupts service. |
-| `kubectl turnaround status --offline` | List active runs. Add `--run ID` for the last checkpoint and pending operation. No credentials or cluster connection are needed. |
-| `kubectl turnaround abort` | Before the first power request, reverse changes owned by this run, preserve prior cordons and replica counts, and check workload health and storage before resuming schedules. |
-| `kubectl turnaround shutdown` | Request one orderly host shutdown at a time, workers first. Independently confirm each VM off before advancing. |
-| `kubectl turnaround recover` | Start from the saved journal. Follow the manual power-on prompts and restore owned changes after the original cluster returns. |
-| `kubectl turnaround verify` | Use fresh read-only observations to check identity, readiness, scheduling, storage and workloads. A recovered partial outage stays distinct. |
+| Admission webhooks that fail closed and depend on Pods in the cluster | New Pods can be blocked, including the webhook's own |
+| StatefulSets that delete their volume claims when scaled down | Stopping them can delete data |
+| Disruption budgets | Draining every node hangs |
+| Pods without a controller | A drain deletes them for good |
+| Running Jobs and active CronJobs | They get interrupted, or start before you have checked your data |
+| An API certificate that expires within 30 days | The cluster may not come back after it expires |
 
-After an interruption, set `JOURNAL` to the original journal path and `RUN_ID` to the ID printed by `plan`. Check the observation time before relying on a saved result. Live health requires a fresh inspection.
+`verify` compares nodes, cordons, workload readiness and replica counts, static and operator-managed Pods, CronJobs, volume claims and webhooks. Just after a cold start the API can repeat old states. So a node needs a recent heartbeat, Pods on a rebooted node must have started after the file was saved, and a clean result has to hold for 15 seconds. This makes a wrong all clear unlikely, not impossible, so check your applications too.
 
-```sh
-kubectl turnaround status --offline --journal "$JOURNAL" --run "$RUN_ID"
-```
+**It cannot check** application data, backups, etcd, DNS, load balancers, storage servers or GitOps tools. It does not compare Jobs or other Pods with the restart policy `Never` or `OnFailure`, which includes KubeVirt virtual machines. Anything your account may not list is reported as not checked. The file contains the names of your workloads, nodes and volumes, but no Secrets, Pod specs or credentials.
 
-All seven commands support `--json`. Review application data and any missed Jobs before allowing schedules to resume. See the [operator guide](docs/operations.md) for required inputs, approvals, cancellation and exit codes.
+## What comes next
 
-## Supported lab
+Cordoning, draining and guided recovery may follow if people find these checks useful. An earlier lab version that also changed the cluster and powered off machines is in the history at commit `9770b9a`.
 
-The tested layout has three kubeadm control planes with stacked etcd and two workers. It uses Ubuntu 24.04, containerd, CoreDNS, kube-proxy, Flannel and the NFS CSI driver. The application uses Deployments and CronJobs. Turnaround blocks unsupported workloads and unfamiliar cluster components.
+**Have you had to shut down a whole cluster?** Please [open an issue](https://github.com/vprashar2929/kubectl-turnaround/issues) about what went wrong, or what `plan` missed.
 
-- [Build a disposable lab](test/lab/README.md#rebuild-from-fresh-guests) on an Apple Silicon Mac with Lima, five Kubernetes VMs and a separate load balancer and storage VM.
-- [Review the sample inventory](examples/inventory.yaml) and [access rules](test/lab/access.yaml) before planning.
-- [Rehearse and cancel](test/lab/README.md#rehearse-and-cancel) or [shut down and recover](test/lab/README.md#shut-down-and-recover). Read the [validation results and limitations](test/lab/README.md#validation-results).
-
-## Contributing
-
-Run `make check` without a cluster. See [contributing](CONTRIBUTING.md) for the development workflow and [security](SECURITY.md) for private reporting.
-
-Licensed under the [Apache License 2.0](LICENSE).
+See [contributing](CONTRIBUTING.md), [security](SECURITY.md) and the [lab guide](test/lab/README.md). Licensed under the [Apache License 2.0](LICENSE).
